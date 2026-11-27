@@ -1905,6 +1905,15 @@ autoplay_shared_data_create(const AutoplayArgs *args, int num_autoplay_threads,
         const char *e = getenv("MAGPIE_VMODEL_HIER");
         g_vmh_use = (e && e[0] == '0') ? 0 : 1;
       }
+      // A warm sync process runs several `autoplay` commands; the turn models
+      // are process globals, so free the previous command's before loading
+      // (the duplicate check below then still catches two files for one turn).
+      for (int t = 0; t < 7; t++) {
+        if (g_vmh_turn[t]) {
+          vmodel_hier_destroy(g_vmh_turn[t]);
+          g_vmh_turn[t] = NULL;
+        }
+      }
       char *saveptr = NULL;
       for (char *p = strtok_r(combined, ":", &saveptr); p;
            p = strtok_r(NULL, ":", &saveptr)) {
@@ -1967,6 +1976,18 @@ autoplay_shared_data_create(const AutoplayArgs *args, int num_autoplay_threads,
       {
         const char *e = getenv("MAGPIE_VMODEL_HIER");
         g_vmh_use = (e && e[0] == '0') ? 0 : 1;
+      }
+      // Warm sync process: free the previous `autoplay` command's bag models
+      // (process globals) before loading, as for the turn models above.
+      for (int b = 0; b < VMH_MAX_BAG; b++) {
+        if (g_vmh_by_bag[b]) {
+          vmodel_hier_destroy(g_vmh_by_bag[b]);
+          g_vmh_by_bag[b] = NULL;
+        }
+        if (g_vmh_spread_by_bag[b]) {
+          vmodel_hier_destroy(g_vmh_spread_by_bag[b]);
+          g_vmh_spread_by_bag[b] = NULL;
+        }
       }
       int loaded_vmh = 0;
       while ((de = readdir(d)) != NULL) {
