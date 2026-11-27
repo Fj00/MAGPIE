@@ -85,8 +85,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Diagnostic counter — incremented once per eb_emit_leaf call that gets
 // past the early-return guards. Paired with force-table credit counters in
@@ -1252,6 +1254,12 @@ typedef struct AutoplayWorker {
   bool ob_active;
   Move ob_forced_move;
   bool ob_forced_move_ready;
+  // MAGPIE_OB_GAME_OUT=<path>: one line per finished game, appended with a single
+  // write() (O_APPEND) so the threads' lines never interleave:
+  //   game_number,seed,p0_score,p1_score,p0_result (2 win / 1 tie / 0 loss),turns
+  // game_number = iter_count: the same -seed gives game k the same seed in every
+  // run, so the rows of two runs pair up by game_number. -1 when unset.
+  int ob_game_out_fd;
 } AutoplayWorker;
 
 AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
@@ -1406,6 +1414,16 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
       autoplay_worker->ob_active = true;
     }
   }
+  autoplay_worker->ob_game_out_fd = -1;
+  const char *ob_game_out = getenv("MAGPIE_OB_GAME_OUT");
+  if (ob_game_out && ob_game_out[0] != '\0') {
+    autoplay_worker->ob_game_out_fd =
+        open(ob_game_out, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (autoplay_worker->ob_game_out_fd < 0) {
+      log_fatal("forced opening: cannot open MAGPIE_OB_GAME_OUT '%s'",
+                ob_game_out);
+    }
+  }
 
   const bool any_player_sims =
       ap_args->p1_sim_args.num_plies > 0 || ap_args->p2_sim_args.num_plies > 0;
@@ -1442,6 +1460,9 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
 void autoplay_worker_destroy(AutoplayWorker *autoplay_worker) {
   if (!autoplay_worker) {
     return;
+  }
+  if (autoplay_worker->ob_game_out_fd >= 0) {
+    close(autoplay_worker->ob_game_out_fd);
   }
   autoplay_results_destroy(autoplay_worker->autoplay_results);
   prng_destroy(autoplay_worker->prng);
@@ -5662,6 +5683,20 @@ void autoplay_add_game(AutoplayWorker *autoplay_worker,
       game_runner->turn_number, divergent, game_runner->seed,
       &game_runner->timing, pair_runner ? pair_runner->game : NULL,
       game_runner->opening_tiles, game_runner->opening_equity);
+  if (autoplay_worker->ob_game_out_fd >= 0) {
+    const Game *g = game_runner->game;
+    const int s0 = equity_to_int(player_get_score(game_get_player(g, 0)));
+    const int s1 = equity_to_int(player_get_score(game_get_player(g, 1)));
+    char line[160];
+    const int n = snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%d,%d\n",
+                           (unsigned long long)game_runner->game_number,
+                           (unsigned long long)game_runner->seed, s0, s1,
+                           s0 > s1 ? 2 : (s0 == s1 ? 1 : 0),
+                           game_runner->turn_number);
+    if (write(autoplay_worker->ob_game_out_fd, line, (size_t)n) != n) {
+      log_fatal("forced opening: short write to MAGPIE_OB_GAME_OUT");
+    }
+  }
   // Credit the force table for this game's final outcome. For stratum-kind
   // targets this is the moment the deficit actually decrements (and only
   // when the outcome bumps min(wins, losses) at the force-turn diff).
