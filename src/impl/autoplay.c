@@ -59,6 +59,7 @@
 #include "../ent/sim_results.h"
 #include "../ent/thread_control.h"
 #include "../ent/transposition_table.h"
+#include "../ent/validated_move.h"
 #include "../ent/xoshiro.h"
 #include "../str/game_string.h"
 #include "../str/inference_string.h"
@@ -1237,6 +1238,20 @@ typedef struct AutoplayWorker {
   // otherwise only ever ranks the one move it plays; this asks it to keep the
   // whole ranked list instead, the same way a simming player already does.
   bool captures_positions;
+  // Forced opening (ported from fork branch opening-bingo, 2026-11-27; placement
+  // calibration test, bots/winpct docs/t1_redo_plan.md step 1b). Read once per
+  // `autoplay` command at worker creation, so a warm sync process can run many:
+  //   MAGPIE_OB_TASKFILE=<path>  line 1 = P1 rack, line 2 = P1 opening move
+  //   MAGPIE_OB_P1_RACK / MAGPIE_OB_P1_OPENING  one-shot env fallback
+  // When active, player 0 starts every game with that rack (drawn from the full
+  // bag) and plays that move on turn 0; the rest of the game is unchanged. Same
+  // -seed -> game k has the same seed, so two moves using the same tiles see the
+  // same draws (paired comparison).
+  char ob_force_rack[16];
+  char ob_force_opening[48];
+  bool ob_active;
+  Move ob_forced_move;
+  bool ob_forced_move_ready;
 } AutoplayWorker;
 
 AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
@@ -1349,6 +1364,48 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
   autoplay_worker->solver_ctx = NULL;
   autoplay_worker->turn_was_solved = false;
   autoplay_worker->turn_was_simmed = false;
+
+  // Forced opening (see the struct). Worker creation runs in the main thread
+  // before the threads start, so getenv / reading the task file is safe here.
+  autoplay_worker->ob_active = false;
+  autoplay_worker->ob_force_rack[0] = '\0';
+  autoplay_worker->ob_force_opening[0] = '\0';
+  autoplay_worker->ob_forced_move_ready = false;
+  const char *ob_taskfile = getenv("MAGPIE_OB_TASKFILE");
+  if (ob_taskfile && ob_taskfile[0] != '\0') {
+    FILE *tf = fopen(ob_taskfile, "r");
+    if (!tf) {
+      log_fatal("forced opening: cannot open MAGPIE_OB_TASKFILE '%s'",
+                ob_taskfile);
+    }
+    if (fgets(autoplay_worker->ob_force_rack,
+              sizeof(autoplay_worker->ob_force_rack), tf) &&
+        fgets(autoplay_worker->ob_force_opening,
+              sizeof(autoplay_worker->ob_force_opening), tf)) {
+      autoplay_worker->ob_force_rack[strcspn(autoplay_worker->ob_force_rack,
+                                             "\r\n")] = '\0';
+      autoplay_worker->ob_force_opening[strcspn(
+          autoplay_worker->ob_force_opening, "\r\n")] = '\0';
+      autoplay_worker->ob_active = autoplay_worker->ob_force_rack[0] != '\0' &&
+                                   autoplay_worker->ob_force_opening[0] != '\0';
+    }
+    fclose(tf);
+    if (!autoplay_worker->ob_active) {
+      log_fatal("forced opening: task file '%s' needs line 1 = rack, line 2 = "
+                "opening move",
+                ob_taskfile);
+    }
+  } else {
+    const char *er = getenv("MAGPIE_OB_P1_RACK");
+    const char *eo = getenv("MAGPIE_OB_P1_OPENING");
+    if (er && er[0] != '\0' && eo && eo[0] != '\0') {
+      snprintf(autoplay_worker->ob_force_rack,
+               sizeof(autoplay_worker->ob_force_rack), "%s", er);
+      snprintf(autoplay_worker->ob_force_opening,
+               sizeof(autoplay_worker->ob_force_opening), "%s", eo);
+      autoplay_worker->ob_active = true;
+    }
+  }
 
   const bool any_player_sims =
       ap_args->p1_sim_args.num_plies > 0 || ap_args->p2_sim_args.num_plies > 0;
@@ -2599,6 +2656,20 @@ void game_runner_start(AutoplayWorker *autoplay_worker, GameRunner *game_runner,
         used_forced_rack = true;
       }
     }
+  }
+  // Forced opening: player 0 starts with the forced rack, drawn from the full
+  // bag (nothing drawn yet), then player 1 draws normally from the same seeded
+  // bag -- identical for every forced move that uses the same tiles.
+  if (!used_forced_rack && autoplay_worker->ob_active) {
+    game_set_starting_player_index(game, 0);
+    const int drawn =
+        draw_rack_string_from_bag(game, 0, autoplay_worker->ob_force_rack);
+    if (drawn < 0) {
+      log_fatal("forced opening: cannot draw rack '%s' (code %d)",
+                autoplay_worker->ob_force_rack, drawn);
+    }
+    draw_to_full_rack(game, 1);
+    used_forced_rack = true;
   }
   if (!used_forced_rack) {
     draw_starting_racks(game);
@@ -4756,6 +4827,31 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
     Move *spare = move_list_get_spare_move(
         autoplay_worker->move_lists[player_on_turn_index]);
     move_copy(spare, game_runner->eb_forced_move);
+    move = spare;
+  }
+  // Forced opening: player 0's turn-0 move (parsed once per run: the board is
+  // empty and the rack identical in every game).
+  if (!move && autoplay_worker->ob_active && game_runner->turn_number == 0 &&
+      player_on_turn_index == 0) {
+    if (!autoplay_worker->ob_forced_move_ready) {
+      ErrorStack *es = error_stack_create();
+      ValidatedMoves *vms = validated_moves_create(
+          game, 0, autoplay_worker->ob_force_opening, false, false, es);
+      if (!error_stack_is_empty(es) ||
+          validated_moves_get_number_of_moves(vms) < 1) {
+        log_fatal("forced opening: cannot parse '%s' for rack '%s'",
+                  autoplay_worker->ob_force_opening,
+                  autoplay_worker->ob_force_rack);
+      }
+      move_copy(&autoplay_worker->ob_forced_move,
+                validated_moves_get_move(vms, 0));
+      validated_moves_destroy(vms);
+      error_stack_destroy(es);
+      autoplay_worker->ob_forced_move_ready = true;
+    }
+    Move *spare = move_list_get_spare_move(
+        autoplay_worker->move_lists[player_on_turn_index]);
+    move_copy(spare, &autoplay_worker->ob_forced_move);
     move = spare;
   }
   // Opening-pass mode: on the opening turn of the starter (the player with
