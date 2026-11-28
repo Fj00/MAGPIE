@@ -86,6 +86,7 @@
 #include <stdio.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -1191,6 +1192,84 @@ void pat_postgen_prebroadcast_func(void *data) {
   }
 }
 
+// Forced-opening POOL (2026-11-27, opening six-pass survival test):
+//   MAGPIE_OB_POOL=<csv>  lines rack,weight,move  (header line "rack,..." skipped;
+//                          move = magpie text: "pass", "ex ABC", "8H WORD")
+// Each game draws one entry with probability weight / sum(weight), from a hash of
+// the game seed (deterministic per game), and player 0 starts with that rack and
+// plays that move on turn 0. Loaded once per process.
+typedef struct ObPoolEntry {
+  char rack[16];
+  char move[48];
+} ObPoolEntry;
+static ObPoolEntry *g_ob_pool = NULL;
+static double *g_ob_pool_cum = NULL;
+static int g_ob_pool_n = 0;
+static pthread_once_t g_ob_pool_once = PTHREAD_ONCE_INIT;
+
+static void ob_pool_load(void) {
+  const char *path = getenv("MAGPIE_OB_POOL");
+  FILE *f = path ? fopen(path, "r") : NULL;
+  if (!f) {
+    log_fatal("MAGPIE_OB_POOL: cannot open '%s'", path ? path : "(unset)");
+  }
+  int cap = 1 << 16;
+  g_ob_pool = malloc_or_die(sizeof(ObPoolEntry) * cap);
+  g_ob_pool_cum = malloc_or_die(sizeof(double) * cap);
+  char line[256];
+  double cum = 0.0;
+  while (fgets(line, sizeof(line), f)) {
+    line[strcspn(line, "\r\n")] = '\0';
+    if (line[0] == '\0' || strncmp(line, "rack,", 5) == 0) {
+      continue;
+    }
+    char *c1 = strchr(line, ',');
+    char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+    if (!c1 || !c2 || c1 - line >= 16 || strlen(c2 + 1) >= 48 || c2[1] == '\0') {
+      log_fatal("MAGPIE_OB_POOL: bad line '%s'", line);
+    }
+    *c1 = '\0';
+    *c2 = '\0';
+    const double w = strtod(c1 + 1, NULL);
+    if (!(w > 0.0)) {
+      continue;
+    }
+    if (g_ob_pool_n == cap) {
+      cap *= 2;
+      g_ob_pool = realloc_or_die(g_ob_pool, sizeof(ObPoolEntry) * cap);
+      g_ob_pool_cum = realloc_or_die(g_ob_pool_cum, sizeof(double) * cap);
+    }
+    snprintf(g_ob_pool[g_ob_pool_n].rack, sizeof(g_ob_pool[0].rack), "%s", line);
+    snprintf(g_ob_pool[g_ob_pool_n].move, sizeof(g_ob_pool[0].move), "%s", c2 + 1);
+    cum += w;
+    g_ob_pool_cum[g_ob_pool_n++] = cum;
+  }
+  fclose(f);
+  if (g_ob_pool_n == 0) {
+    log_fatal("MAGPIE_OB_POOL: no entries with weight > 0 in '%s'", path);
+  }
+  log_warn("MAGPIE_OB_POOL: %d entries, total weight %.6g", g_ob_pool_n, cum);
+}
+
+static int ob_pool_pick(uint64_t seed) {
+  uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  z ^= z >> 31;
+  const double u = (double)(z >> 11) * (1.0 / 9007199254740992.0) *
+                   g_ob_pool_cum[g_ob_pool_n - 1];
+  int lo = 0, hi = g_ob_pool_n - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi) / 2;
+    if (g_ob_pool_cum[mid] > u) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo;
+}
+
 typedef struct AutoplayWorker {
   int worker_index;
   AutoplayArgs args;
@@ -1254,6 +1333,10 @@ typedef struct AutoplayWorker {
   bool ob_active;
   Move ob_forced_move;
   bool ob_forced_move_ready;
+  // MAGPIE_OB_POOL (per-game rack + move from a weighted pool) and
+  // MAGPIE_OB_ABORT_ON_PLAY=1 (end the game at its first tile placement).
+  bool ob_pool_active;
+  bool ob_abort_on_play;
   // MAGPIE_OB_GAME_OUT=<path>: one line per finished game, appended with a single
   // write() (O_APPEND) so the threads' lines never interleave:
   //   game_number,seed,p0_score,p1_score,p0_result (2 win / 1 tie / 0 loss),turns
@@ -1436,6 +1519,16 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
       log_fatal("cannot open MAGPIE_EB_FINAL_OUT '%s'", eb_final_out);
     }
   }
+  const char *ob_pool = getenv("MAGPIE_OB_POOL");
+  autoplay_worker->ob_pool_active = ob_pool && ob_pool[0] != '\0';
+  if (autoplay_worker->ob_pool_active) {
+    if (autoplay_worker->ob_active) {
+      log_fatal("MAGPIE_OB_POOL cannot be combined with MAGPIE_OB_TASKFILE / _P1_RACK");
+    }
+    pthread_once(&g_ob_pool_once, ob_pool_load);
+  }
+  const char *ob_abort = getenv("MAGPIE_OB_ABORT_ON_PLAY");
+  autoplay_worker->ob_abort_on_play = ob_abort && strcmp(ob_abort, "1") == 0;
 
   const bool any_player_sims =
       ap_args->p1_sim_args.num_plies > 0 || ap_args->p2_sim_args.num_plies > 0;
@@ -2378,6 +2471,12 @@ typedef struct GameRunner {
   // Set true once we know this game cannot be a recorded 6-pass-cycle game
   // (e.g. a tile was placed). Causes game_runner_is_game_over to short-circuit.
   bool pass_cycle_abandoned;
+  // MAGPIE_OB_POOL per-game forced opening (see ob_pool_load).
+  bool ob_game_active;
+  char ob_game_rack[16];
+  char ob_game_move[48];
+  int ob_first_play_turn;   // turn_number of the first tile placement, -1 = none
+  bool ob_abandoned;        // MAGPIE_OB_ABORT_ON_PLAY: ended at the first play
 
   // Empty-board / pass-cycle value sub-model recorder state (slice 1).
   // One snapshot per cycle-alive empty-board turn the player on turn faced;
@@ -2653,6 +2752,9 @@ void game_runner_start(AutoplayWorker *autoplay_worker, GameRunner *game_runner,
   game_runner->pass_cycle_opp_rack_str = NULL;
   game_runner->pass_cycle_n_moves = 0;
   game_runner->pass_cycle_abandoned = false;
+  game_runner->ob_game_active = false;
+  game_runner->ob_first_play_turn = -1;
+  game_runner->ob_abandoned = false;
   if (!used_forced_rack && game_runner->shared_data->pass_cycle_table) {
     PassCycleTable *pct = game_runner->shared_data->pass_cycle_table;
     const int p1 = starting_player_index;
@@ -2727,6 +2829,23 @@ void game_runner_start(AutoplayWorker *autoplay_worker, GameRunner *game_runner,
     }
     draw_to_full_rack(game, 1);
     used_forced_rack = true;
+  }
+  // Forced-opening POOL: this game's rack + move, picked from the seed.
+  if (!used_forced_rack && autoplay_worker->ob_pool_active) {
+    const ObPoolEntry *pe = &g_ob_pool[ob_pool_pick(game_runner->seed)];
+    snprintf(game_runner->ob_game_rack, sizeof(game_runner->ob_game_rack), "%s",
+             pe->rack);
+    snprintf(game_runner->ob_game_move, sizeof(game_runner->ob_game_move), "%s",
+             pe->move);
+    game_set_starting_player_index(game, 0);
+    const int drawn = draw_rack_string_from_bag(game, 0, game_runner->ob_game_rack);
+    if (drawn < 0) {
+      log_fatal("MAGPIE_OB_POOL: cannot draw rack '%s' (code %d)",
+                game_runner->ob_game_rack, drawn);
+    }
+    draw_to_full_rack(game, 1);
+    used_forced_rack = true;
+    game_runner->ob_game_active = true;
   }
   if (!used_forced_rack) {
     draw_starting_racks(game);
@@ -2809,7 +2928,8 @@ bool game_runner_is_game_over(GameRunner *game_runner) {
   return game_over(game_runner->game) ||
          (game_runner->shared_data->leavegen_shared_data &&
           bag_get_letters(game_get_bag(game_runner->game)) < (RACK_SIZE)) ||
-         (game_runner->pass_cycle_abandoned && !eb_strata_active);
+         (game_runner->pass_cycle_abandoned && !eb_strata_active) ||
+         game_runner->ob_abandoned;
 }
 
 const Move *game_runner_get_top_simming_move(AutoplayWorker *autoplay_worker,
@@ -4911,6 +5031,23 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
     move_copy(spare, &autoplay_worker->ob_forced_move);
     move = spare;
   }
+  // Forced-opening POOL: this game's turn-0 move (parsed per game).
+  if (!move && game_runner->ob_game_active && game_runner->turn_number == 0 &&
+      player_on_turn_index == 0) {
+    ErrorStack *es = error_stack_create();
+    ValidatedMoves *vms = validated_moves_create(game, 0, game_runner->ob_game_move,
+                                                 false, false, es);
+    if (!error_stack_is_empty(es) || validated_moves_get_number_of_moves(vms) < 1) {
+      log_fatal("MAGPIE_OB_POOL: cannot parse '%s' for rack '%s'",
+                game_runner->ob_game_move, game_runner->ob_game_rack);
+    }
+    Move *spare = move_list_get_spare_move(
+        autoplay_worker->move_lists[player_on_turn_index]);
+    move_copy(spare, validated_moves_get_move(vms, 0));
+    validated_moves_destroy(vms);
+    error_stack_destroy(es);
+    move = spare;
+  }
   // Opening-pass mode: on the opening turn of the starter (the player with
   // the forced rack) in the pass branch, override the move with a pass.
   if (!move && game_runner->opening_pass_rack_idx >= 0 &&
@@ -5450,6 +5587,14 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
 
   play_move(move, game, NULL);
 
+  if (game_runner->ob_game_active && game_runner->ob_first_play_turn < 0 &&
+      move_get_type(move) == GAME_EVENT_TILE_PLACEMENT_MOVE) {
+    game_runner->ob_first_play_turn = game_runner->turn_number;
+    if (autoplay_worker->ob_abort_on_play) {
+      game_runner->ob_abandoned = true;
+    }
+  }
+
   // After 6 turns: if the game didn't end via consecutive-zeros on this move,
   // it never will be a recorded 6-pass-cycle game.
   if (game_runner->pass_cycle_active && game_runner->pass_cycle_n_moves >= 6 &&
@@ -5723,12 +5868,22 @@ void autoplay_add_game(AutoplayWorker *autoplay_worker,
     const Game *g = game_runner->game;
     const int s0 = equity_to_int(player_get_score(game_get_player(g, 0)));
     const int s1 = equity_to_int(player_get_score(game_get_player(g, 1)));
-    char line[160];
-    const int n = snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%d,%d\n",
-                           (unsigned long long)game_runner->game_number,
-                           (unsigned long long)game_runner->seed, s0, s1,
-                           s0 > s1 ? 2 : (s0 == s1 ? 1 : 0),
-                           game_runner->turn_number);
+    char line[200];
+    int n;
+    if (game_runner->ob_game_active) {
+      // pool mode: + pool rack, first tile-placement turn (-1 none), end reason
+      n = snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%d,%d,%s,%d,%d\n",
+                   (unsigned long long)game_runner->game_number,
+                   (unsigned long long)game_runner->seed, s0, s1,
+                   s0 > s1 ? 2 : (s0 == s1 ? 1 : 0), game_runner->turn_number,
+                   game_runner->ob_game_rack, game_runner->ob_first_play_turn,
+                   (int)game_get_game_end_reason(g));
+    } else {
+      n = snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%d,%d\n",
+                   (unsigned long long)game_runner->game_number,
+                   (unsigned long long)game_runner->seed, s0, s1,
+                   s0 > s1 ? 2 : (s0 == s1 ? 1 : 0), game_runner->turn_number);
+    }
     if (write(autoplay_worker->ob_game_out_fd, line, (size_t)n) != n) {
       log_fatal("forced opening: short write to MAGPIE_OB_GAME_OUT");
     }
