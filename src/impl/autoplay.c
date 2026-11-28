@@ -1260,6 +1260,9 @@ typedef struct AutoplayWorker {
   // game_number = iter_count: the same -seed gives game k the same seed in every
   // run, so the rows of two runs pair up by game_number. -1 when unset.
   int ob_game_out_fd;
+  // MAGPIE_EB_FINAL_OUT (2026-11-27): one line per emitted EB target row with both
+  // players' FINAL racks and scores (the strata rows have the outcome only).
+  int eb_final_out_fd;
 } AutoplayWorker;
 
 AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
@@ -1424,6 +1427,15 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
                 ob_game_out);
     }
   }
+  autoplay_worker->eb_final_out_fd = -1;
+  const char *eb_final_out = getenv("MAGPIE_EB_FINAL_OUT");
+  if (eb_final_out && eb_final_out[0] != '\0') {
+    autoplay_worker->eb_final_out_fd =
+        open(eb_final_out, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (autoplay_worker->eb_final_out_fd < 0) {
+      log_fatal("cannot open MAGPIE_EB_FINAL_OUT '%s'", eb_final_out);
+    }
+  }
 
   const bool any_player_sims =
       ap_args->p1_sim_args.num_plies > 0 || ap_args->p2_sim_args.num_plies > 0;
@@ -1463,6 +1475,9 @@ void autoplay_worker_destroy(AutoplayWorker *autoplay_worker) {
   }
   if (autoplay_worker->ob_game_out_fd >= 0) {
     close(autoplay_worker->ob_game_out_fd);
+  }
+  if (autoplay_worker->eb_final_out_fd >= 0) {
+    close(autoplay_worker->eb_final_out_fd);
   }
   autoplay_results_destroy(autoplay_worker->autoplay_results);
   prng_destroy(autoplay_worker->prng);
@@ -6636,6 +6651,38 @@ static void eb_emit_leaf(AutoplayWorker *w, GameRunner *gr, uint64_t branch_id) 
       gr->eb_snaps[idx].natural_slot, gr->eb_snaps[idx].move_score,
       gr->eb_divergence_turn, gr->eb_p1_rack_source,
       gr->eb_p1_force_kind, gr->eb_p2_force_kind);
+
+  if (w->eb_final_out_fd >= 0) {
+    // pair_id,branch_id,turn,kind,mover_final_rack,opp_final_rack,mover_score,
+    // opp_score,end_reason -- racks canonical like the snap (A..Z then '?').
+    char fr[2][RACK_SIZE + 1];
+    const LetterDistribution *ld_f = game_get_ld(gr->game);
+    for (int s = 0; s < 2; s++) {
+      const Rack *rk = player_get_rack(game_get_player(gr->game, s == 0 ? p : 1 - p));
+      int rn = 0;
+      const uint16_t ds = rack_get_dist_size(rk);
+      for (uint16_t i = 1; i < ds && rn < RACK_SIZE; i++) {
+        for (int k = 0; k < rack_get_letter(rk, i) && rn < RACK_SIZE; k++) {
+          fr[s][rn++] = ld_f->ld_ml_to_hl[i][0];
+        }
+      }
+      for (int k = 0; k < rack_get_letter(rk, 0) && rn < RACK_SIZE; k++) {
+        fr[s][rn++] = '?';
+      }
+      fr[s][rn] = '\0';
+    }
+    char line[160];
+    const int n = snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%s,%s,%d,%d,%d\n",
+                           (unsigned long long)gr->game_number,
+                           (unsigned long long)branch_id,
+                           gr->eb_snaps[idx].turn_on_empty_board,
+                           gr->eb_snaps[idx].action_kind, fr[0], fr[1], my, opp,
+                           (int)game_get_game_end_reason(gr->game));
+    if (n > 0 && n < (int)sizeof(line) &&
+        write(w->eb_final_out_fd, line, (size_t)n) != n) {
+      log_fatal("MAGPIE_EB_FINAL_OUT write failed");
+    }
+  }
 
   // Force-target credit at the target snap. Multi-credit: a single play
   // can match many leave cells (tile + pair + stratum kinds at the same
