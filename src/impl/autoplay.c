@@ -96,6 +96,16 @@
 // the progress line to investigate the multi-credit regression (cf.
 // noble-popping-kitten plan).
 static _Atomic uint64_t g_eb_leaves_emitted = 0;
+// MAGPIE_EB_NATURAL: games abandoned by a play before the target, by the 0-based
+// turn of that play (index 0..5), and games that reached the target.
+static _Atomic uint64_t g_eb_nat_abandoned[6] = {0};
+static _Atomic uint64_t g_eb_nat_reached = 0;
+static _Atomic uint64_t g_eb_nat_racks_ok = 0;       // k racks injected (or natural kept)
+static _Atomic uint64_t g_eb_nat_racks_skipped = 0;  // k racks whose swap failed (no rows)
+static _Atomic uint64_t g_eb_nat_cred_full = 0;      // credits refused: position set half full
+// Per-position credit set size (N8). Half-full = refuse further credits for that
+// position (under-credits -> the run samples longer; counted above).
+#define EB_NAT_CRED_SLOTS 16384
 // Per-leaf cost decomposition counters (noble-popping-kitten plan, T5
 // vs T6 ms/leaf gap). All reset per progress tick alongside leaves.
 //   post_turns: HastyBot turns played past the TARGET turn, summed across
@@ -1337,6 +1347,12 @@ typedef struct AutoplayWorker {
   // MAGPIE_OB_ABORT_ON_PLAY=1 (end the game at its first tile placement).
   bool ob_pool_active;
   bool ob_abort_on_play;
+  // MAGPIE_EB_NATURAL=1 (2026-11-29, docs/opening_turns_redesign.md 6a): EB target-turn
+  // recording on NATURAL positions. P1's rack from MAGPIE_OB_POOL, P2 a bag draw,
+  // every turn before the target by the players' own policy (no pass-cycle forcing,
+  // no opponent pass/exchange fork); a play before the target abandons the game.
+  bool eb_natural;
+  int eb_natural_k;  // MAGPIE_EB_NATURAL_K: mover racks per natural position (1..64)
   // MAGPIE_OB_GAME_OUT=<path>: one line per finished game, appended with a single
   // write() (O_APPEND) so the threads' lines never interleave:
   //   game_number,seed,p0_score,p1_score,p0_result (2 win / 1 tie / 0 loss),turns
@@ -1529,6 +1545,33 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
   }
   const char *ob_abort = getenv("MAGPIE_OB_ABORT_ON_PLAY");
   autoplay_worker->ob_abort_on_play = ob_abort && strcmp(ob_abort, "1") == 0;
+  const char *eb_nat = getenv("MAGPIE_EB_NATURAL");
+  autoplay_worker->eb_natural = eb_nat && strcmp(eb_nat, "1") == 0;
+  if (autoplay_worker->eb_natural) {
+    // MAGPIE_OB_POOL is OPTIONAL: with it P1's rack + T1 move come from the pool
+    // (speed-up, valid only if the pool = the T1 policy's own scoreless choices);
+    // without it P1 gets a natural deal and the T1 model picks (exact).
+    const char *pcr = getenv("MAGPIE_PASS_CYCLE_RACKS");
+    if (pcr && pcr[0] != '\0') {
+      log_fatal("MAGPIE_EB_NATURAL=1 cannot be combined with MAGPIE_PASS_CYCLE_RACKS");
+    }
+    if (autoplay_worker->ob_abort_on_play) {
+      log_fatal("MAGPIE_EB_NATURAL=1 has its own abort rule (a play BEFORE the target); "
+                "unset MAGPIE_OB_ABORT_ON_PLAY");
+    }
+    if (autoplay_worker->eb_final_out_fd < 0) {
+      log_fatal("MAGPIE_EB_NATURAL=1 needs MAGPIE_EB_FINAL_OUT (position id, rack k, "
+                "category, opponent racks per row)");
+    }
+  }
+  autoplay_worker->eb_natural_k = 1;
+  const char *eb_nat_k = getenv("MAGPIE_EB_NATURAL_K");
+  if (eb_nat_k && eb_nat_k[0] != '\0') {
+    autoplay_worker->eb_natural_k = atoi(eb_nat_k);
+    if (autoplay_worker->eb_natural_k < 1 || autoplay_worker->eb_natural_k > 64) {
+      log_fatal("MAGPIE_EB_NATURAL_K must be 1..64, got '%s'", eb_nat_k);
+    }
+  }
 
   const bool any_player_sims =
       ap_args->p1_sim_args.num_plies > 0 || ap_args->p2_sim_args.num_plies > 0;
@@ -2541,6 +2584,21 @@ typedef struct GameRunner {
   // when not from play_index). Consumed in eb_enumerate_actions to
   // build the targeted-play fanout slots.
   int64_t eb_target_rack_id;
+  // MAGPIE_EB_NATURAL (2026-11-29): the natural position at the target is kept and
+  // K mover racks are injected into it one after another (eb_nat_k = 0..K-1;
+  // eb_nat_injected = the current k's rack is already in place). eb_nat_cat =
+  // injection category (-1 natural rack kept, 0 pass, 1 exch, 2 bingo, 3 rare,
+  // 4 play). eb_nat_opp_rack = the opponent's rack at the target (canonical).
+  int eb_nat_k;
+  bool eb_nat_injected;
+  int eb_nat_cat;
+  char eb_nat_opp_rack[RACK_SIZE + 2];
+  // Per-natural-position force credit (N8): (cell, outcome) pairs already credited
+  // at this position; open addressing, cleared from eb_nat_cred_used at each new
+  // position.
+  uintptr_t eb_nat_cred_key[EB_NAT_CRED_SLOTS];
+  int eb_nat_cred_used[EB_NAT_CRED_SLOTS];
+  int eb_nat_cred_n;
   // play_index play_id of the specific play picked by
   // play_index_pick_starved_rack alongside the rack (or -1 when not in
   // late-stage mode). Consumed in eb_enumerate_actions to force-include
@@ -2642,6 +2700,12 @@ GameRunner *game_runner_create(AutoplayWorker *autoplay_worker) {
   game_runner->eb_p2_force_kind = 0;
   game_runner->eb_target_rack_id = -1;
   game_runner->eb_target_play_id = -1;
+  game_runner->eb_nat_k = 0;
+  game_runner->eb_nat_injected = false;
+  game_runner->eb_nat_cat = -1;
+  game_runner->eb_nat_opp_rack[0] = '\0';
+  memset(game_runner->eb_nat_cred_key, 0, sizeof(game_runner->eb_nat_cred_key));
+  game_runner->eb_nat_cred_n = 0;
   game_runner->eb_natural_slot = -1;
   game_runner->eb_divergence_turn = -1;
   game_runner->eb_last_divergence_turn = -1;
@@ -2861,8 +2925,18 @@ void game_runner_start(AutoplayWorker *autoplay_worker, GameRunner *game_runner,
   game_runner->eb_active =
       (game_runner->shared_data->empty_board_recorder != NULL ||
        game_runner->shared_data->empty_board_strata_recorder != NULL) &&
-      game_runner->pass_cycle_active;
+      (game_runner->pass_cycle_active ||
+       (autoplay_worker->eb_natural &&
+        (game_runner->ob_game_active || !autoplay_worker->ob_pool_active)));
   game_runner->eb_forced_move = NULL;
+  // Per-game reset (2026-11-29 audit: eb_target_rack_id was only ever set, never
+  // reset, so a later game / branch could use another rack's targeted-play filter).
+  game_runner->eb_target_rack_id = -1;
+  game_runner->eb_target_play_id = -1;
+  game_runner->eb_nat_k = 0;
+  game_runner->eb_nat_injected = false;
+  game_runner->eb_nat_cat = -1;
+  game_runner->eb_nat_opp_rack[0] = '\0';
 
   // (upstream 2026-11: timed play and play choosers; the starting racks were
   // drawn above, forced or plain)
@@ -5208,7 +5282,8 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
   // (Legacy T1/T2 explicit force-kind block removed — replaced by the
   // role-driven force block above which uses eb_classify_turn instead of
   // iter_count-derived force_kind bits.)
-  if (!move) {
+  // MAGPIE_EB_NATURAL (N6): no legacy force-table move anywhere in the game.
+  if (!move && !autoplay_worker->eb_natural) {
     move = try_forced_move(autoplay_worker, game_runner);
   }
   if (!move) {
@@ -5587,11 +5662,21 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
 
   play_move(move, game, NULL);
 
-  if (game_runner->ob_game_active && game_runner->ob_first_play_turn < 0 &&
+  if ((game_runner->ob_game_active || autoplay_worker->eb_natural) &&
+      game_runner->ob_first_play_turn < 0 &&
       move_get_type(move) == GAME_EVENT_TILE_PLACEMENT_MOVE) {
     game_runner->ob_first_play_turn = game_runner->turn_number;
     if (autoplay_worker->ob_abort_on_play) {
       game_runner->ob_abandoned = true;
+    }
+    // MAGPIE_EB_NATURAL: a play BEFORE the target turn (turn_number is 0-based:
+    // target T = turn_number T-1) means this natural game never reaches an empty
+    // board at T -> abandon (no rows). A play at/after the target is the data.
+    if (autoplay_worker->eb_natural &&
+        game_runner->turn_number < game_runner->shared_data->eb_target_turn - 1) {
+      game_runner->ob_abandoned = true;
+      atomic_fetch_add_explicit(&g_eb_nat_abandoned[game_runner->turn_number], 1,
+                                memory_order_relaxed);
     }
   }
 
@@ -5717,6 +5802,31 @@ void print_current_status(AutoplayWorker *autoplay_worker,
     const uint64_t leaves =
         atomic_exchange_explicit(&g_eb_leaves_emitted, 0,
                                  memory_order_relaxed);
+    {  // MAGPIE_EB_NATURAL progress (cumulative; not reset)
+      uint64_t ab[6], ab_tot = 0;
+      for (int i = 0; i < 6; i++) {
+        ab[i] = atomic_load_explicit(&g_eb_nat_abandoned[i], memory_order_relaxed);
+        ab_tot += ab[i];
+      }
+      const uint64_t reached =
+          atomic_load_explicit(&g_eb_nat_reached, memory_order_relaxed);
+      if (reached + ab_tot > 0) {
+        fprintf(stderr,
+                "eb_natural: reached target %llu, abandoned %llu (first play at "
+                "T1 %llu T2 %llu T3 %llu T4 %llu T5 %llu), racks ok %llu skipped %llu, "
+                "credits refused (set full) %llu\n",
+                (unsigned long long)reached, (unsigned long long)ab_tot,
+                (unsigned long long)ab[0], (unsigned long long)ab[1],
+                (unsigned long long)ab[2], (unsigned long long)ab[3],
+                (unsigned long long)ab[4],
+                (unsigned long long)atomic_load_explicit(&g_eb_nat_racks_ok,
+                                                         memory_order_relaxed),
+                (unsigned long long)atomic_load_explicit(&g_eb_nat_racks_skipped,
+                                                         memory_order_relaxed),
+                (unsigned long long)atomic_load_explicit(&g_eb_nat_cred_full,
+                                                         memory_order_relaxed));
+      }
+    }
     const uint64_t annot =
         atomic_exchange_explicit(&g_eb_annotate_cells_added, 0,
                                  memory_order_relaxed);
@@ -6435,6 +6545,9 @@ static int eb_enumerate_actions(AutoplayWorker *w, GameRunner *gr) {
   // REC_PRE and POST never fork — natural-play path drives the move (force
   // pass for REC_PRE via the role-driven force block; HastyBot for POST).
   if (role == EB_ROLE_REC_PRE || role == EB_ROLE_POST) return 0;
+  // MAGPIE_EB_NATURAL: no fork before the target -- the opponent plays its own
+  // policy (no forced pass / static-equity exchange branches).
+  if (w->eb_natural && role != EB_ROLE_TARGET) return 0;
 
   const int p_idx = game_get_player_on_turn_index(gr->game);
   char canon[RACK_SIZE + 2] = {0};
@@ -6770,6 +6883,27 @@ static int eb_enumerate_actions(AutoplayWorker *w, GameRunner *gr) {
 }
 
 // Emit captured eb_snaps for this leaf branch with its eventual_outcome.
+// MAGPIE_EB_NATURAL (N8): true the FIRST time (cell, oc) is credited at the
+// current natural position (oc: 0 loss, 1 tie, 2 win, 3 count-only cell), so a
+// cell's W / L counts distinct natural positions whatever K and the fan-out.
+// The set is emptied in eb_nat_target. Half full -> refuse (counted).
+static bool eb_nat_credit_once(GameRunner *gr, const void *cell, int oc) {
+  if (gr->eb_nat_cred_n >= EB_NAT_CRED_SLOTS / 2) {
+    atomic_fetch_add_explicit(&g_eb_nat_cred_full, 1, memory_order_relaxed);
+    return false;
+  }
+  const uintptr_t key = (uintptr_t)cell | (uintptr_t)(oc & 3);
+  size_t i = (size_t)(((uint64_t)key * 0x9e3779b97f4a7c15ULL) >> 50) &
+             (EB_NAT_CRED_SLOTS - 1);
+  while (gr->eb_nat_cred_key[i] != 0) {
+    if (gr->eb_nat_cred_key[i] == key) return false;
+    i = (i + 1) & (EB_NAT_CRED_SLOTS - 1);
+  }
+  gr->eb_nat_cred_key[i] = key;
+  gr->eb_nat_cred_used[gr->eb_nat_cred_n++] = (int)i;
+  return true;
+}
+
 static void eb_emit_leaf(AutoplayWorker *w, GameRunner *gr, uint64_t branch_id) {
   EmptyBoardRecorder *ebr = w->shared_data->empty_board_recorder;
   EmptyBoardStrataRecorder *ebs = w->shared_data->empty_board_strata_recorder;
@@ -6826,13 +6960,24 @@ static void eb_emit_leaf(AutoplayWorker *w, GameRunner *gr, uint64_t branch_id) 
       }
       fr[s][rn] = '\0';
     }
-    char line[160];
-    const int n = snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%s,%s,%d,%d,%d\n",
-                           (unsigned long long)gr->game_number,
-                           (unsigned long long)branch_id,
-                           gr->eb_snaps[idx].turn_on_empty_board,
-                           gr->eb_snaps[idx].action_kind, fr[0], fr[1], my, opp,
-                           (int)game_get_game_end_reason(gr->game));
+    char line[200];
+    // MAGPIE_EB_NATURAL appends: k (mover rack index at this natural position),
+    // injection category (-1 natural rack), opponent's rack at the target.
+    const int n =
+        w->eb_natural
+            ? snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%s,%s,%d,%d,%d,%d,%d,%s\n",
+                       (unsigned long long)gr->game_number,
+                       (unsigned long long)branch_id,
+                       gr->eb_snaps[idx].turn_on_empty_board,
+                       gr->eb_snaps[idx].action_kind, fr[0], fr[1], my, opp,
+                       (int)game_get_game_end_reason(gr->game), gr->eb_nat_k,
+                       gr->eb_nat_cat, gr->eb_nat_opp_rack)
+            : snprintf(line, sizeof(line), "%llu,%llu,%d,%d,%s,%s,%d,%d,%d\n",
+                       (unsigned long long)gr->game_number,
+                       (unsigned long long)branch_id,
+                       gr->eb_snaps[idx].turn_on_empty_board,
+                       gr->eb_snaps[idx].action_kind, fr[0], fr[1], my, opp,
+                       (int)game_get_game_end_reason(gr->game));
     if (n > 0 && n < (int)sizeof(line) &&
         write(w->eb_final_out_fd, line, (size_t)n) != n) {
       log_fatal("MAGPIE_EB_FINAL_OUT write failed");
@@ -6856,7 +7001,9 @@ static void eb_emit_leaf(AutoplayWorker *w, GameRunner *gr, uint64_t branch_id) 
     const uint8_t cnt = gr->eb_snap_force_target_count[target_turn];
     for (uint8_t k = 0; k < cnt; k++) {
       ForceTarget *ft_target = gr->eb_snap_force_targets[target_turn][k];
-      if (ft_target != NULL) {
+      if (ft_target != NULL &&
+          (!w->eb_natural ||
+           eb_nat_credit_once(gr, ft_target, is_win ? 2 : (is_tie ? 1 : 0)))) {
         atomic_fetch_add_explicit(&g_eb_emit_cells_credited, 1,
                                    memory_order_relaxed);
         atomic_fetch_add_explicit(&g_eb_force_decrement_calls, 1,
@@ -6874,7 +7021,7 @@ static void eb_emit_leaf(AutoplayWorker *w, GameRunner *gr, uint64_t branch_id) 
   if (w->shared_data->force_table != NULL && gr->eb_snap_bag_count[idx] > 0) {
     for (int b = 0; b < gr->eb_snap_bag_count[idx]; b++) {
       ForceTarget *bt = gr->eb_snap_bag_targets[idx][b];
-      if (bt != NULL) {
+      if (bt != NULL && (!w->eb_natural || eb_nat_credit_once(gr, bt, 3))) {
         // is_win/is_tie irrelevant for count-based credit; pass false/false.
         force_table_credit_game(w->shared_data->force_table, bt,
                                 gr->eb_snaps[idx].move_score, false, false);
@@ -7027,14 +7174,21 @@ static bool inject_target_turn_rack_for_category(
 // 0.60). The four non-rare categories share equally in (1 - rare_frac).
 // Missing pools leave the natural rack for their slice.
 // Only fires when the on-turn player matches rare_target_player.
-static void inject_target_turn_rack_by_category(
+// Returns 1 = a rack was swapped in, 0 = the swap FAILED (swap_player_rack restored
+// the previous rack -- MAGPIE_EB_NATURAL skips such a k), -1 = no injection (wrong
+// player, or no pool for the drawn category: the natural rack stays, a valid row).
+// Category -> gr->eb_nat_cat (-1 when no injection).
+static int inject_target_turn_rack_by_category(
     AutoplayWorker *w, GameRunner *gr, uint64_t seed) {
   // Reset per-call so stale values from the previous game don't leak
   // into the consumer at eb_enumerate_actions. The late-stage path
   // below sets play_id when it succeeds; other paths leave it at -1.
+  // (2026-11-29) Same for rack_id: only the play-index paths set it.
   gr->eb_target_play_id = -1;
+  gr->eb_target_rack_id = -1;
+  gr->eb_nat_cat = -1;
   const int p = game_get_player_on_turn_index(gr->game);
-  if (p != w->shared_data->rare_target_player) return;
+  if (p != w->shared_data->rare_target_player) return -1;
 
   // Phase 4: late-stage targeted mode bypasses the category sampler
   // entirely. Pick a starved cell, then a rack reaching it, and capture
@@ -7051,9 +7205,13 @@ static void inject_target_turn_rack_by_category(
     if (target) {
       gr->eb_target_rack_id = (int64_t)rid;
       gr->eb_target_play_id = (int64_t)pid;
-      swap_player_rack(gr->game, p, target);
+      gr->eb_nat_cat = 3;
+      if (swap_player_rack(gr->game, p, target)) return 1;
+      gr->eb_target_rack_id = -1;  // failed swap: the targeted filter must not apply
+      gr->eb_target_play_id = -1;
+      return 0;
     }
-    return;
+    return -1;
   }
 
   // Compute current rare_frac via the adaptive ramp. Reading the deficit
@@ -7135,8 +7293,58 @@ static void inject_target_turn_rack_by_category(
   } else if (cat == 4 && w->shared_data->play_pool != NULL) {
     pass_cycle_sample_p1(w->shared_data->play_pool, seed, &target);
   }
-  if (target == NULL) return;  // pool unset → leave natural rack
-  swap_player_rack(gr->game, p, target);
+  if (target == NULL) {  // pool unset → leave natural rack
+    gr->eb_target_rack_id = -1;
+    return -1;
+  }
+  gr->eb_nat_cat = cat;
+  if (swap_player_rack(gr->game, p, target)) return 1;
+  gr->eb_target_rack_id = -1;  // failed swap: the targeted filter must not apply
+  return 0;
+}
+
+static void play_eb_dfs(AutoplayWorker *w, GameRunner *gr, uint64_t branch_id);
+
+// MAGPIE_EB_NATURAL (N5): a natural game has reached the target turn on an empty
+// board. Keep this natural position; inject K mover racks one after another (bag
+// only), each followed by the usual target fan-out. A k whose swap fails is
+// SKIPPED (no rows); the natural rack (no pool for the drawn category) is used at
+// most once per position. Rows carry branch_id = k * 1024 + slot + 1 (N7).
+static void eb_nat_target(AutoplayWorker *w, GameRunner *gr) {
+  atomic_fetch_add_explicit(&g_eb_nat_reached, 1, memory_order_relaxed);
+  const int mover = game_get_player_on_turn_index(gr->game);
+  pass_cycle_stringify_rack(gr->game, 1 - mover, gr->eb_nat_opp_rack);
+  for (int i = 0; i < gr->eb_nat_cred_n; i++) {  // new position: empty credit set
+    gr->eb_nat_cred_key[gr->eb_nat_cred_used[i]] = 0;
+  }
+  gr->eb_nat_cred_n = 0;
+  Game *saved = game_duplicate(gr->game);
+  EbMetaSave meta;
+  eb_meta_save(gr, &meta);
+  bool natural_done = false;
+  for (int k = 0; k < w->eb_natural_k; k++) {
+    if (k > 0) {
+      game_copy(gr->game, saved);
+      eb_meta_restore(gr, &meta);
+    }
+    gr->eb_nat_k = k;
+    const int st = inject_target_turn_rack_by_category(
+        w, gr, gr->seed ^ ((uint64_t)(k + 1) * 0x9e3779b97f4a7c15ULL));
+    if (st == 0 || (st < 0 && natural_done)) {
+      if (st == 0) {
+        atomic_fetch_add_explicit(&g_eb_nat_racks_skipped, 1, memory_order_relaxed);
+      }
+      continue;
+    }
+    if (st < 0) natural_done = true;
+    atomic_fetch_add_explicit(&g_eb_nat_racks_ok, 1, memory_order_relaxed);
+    gr->eb_nat_injected = true;
+    play_eb_dfs(w, gr, (uint64_t)k);
+    gr->eb_nat_injected = false;
+  }
+  game_copy(gr->game, saved);
+  eb_meta_restore(gr, &meta);
+  game_destroy(saved);
 }
 
 // Recursive DFS. Plays moves until a fork point or game-end. At a fork
@@ -7179,7 +7387,13 @@ static void play_eb_dfs(AutoplayWorker *w, GameRunner *gr,
       return;
     }
 
-    if (gr->eb_active &&
+    if (w->eb_natural && gr->eb_active && !gr->eb_nat_injected &&
+        gr->eb_n_snaps == w->shared_data->eb_target_turn - 1 &&
+        board_get_tiles_played(game_get_board(gr->game)) == 0) {
+      eb_nat_target(w, gr);
+      return;
+    }
+    if (!w->eb_natural && gr->eb_active &&
         gr->eb_n_snaps == w->shared_data->eb_target_turn - 1 &&
         board_get_tiles_played(game_get_board(gr->game)) == 0 &&
         (w->shared_data->pass_pool != NULL ||
@@ -7285,7 +7499,11 @@ static void play_eb_dfs(AutoplayWorker *w, GameRunner *gr,
       // Encode the SLOT INDEX (not iteration index) so the action at each
       // fork-depth is recoverable regardless of which slots happened to be
       // populated for that position.
-      play_eb_dfs(w, gr, (branch_id << 8) | (uint64_t)(s + 1));
+      // MAGPIE_EB_NATURAL: one fork level (the target) under rack k = branch_id:
+      // id = k * 1024 + slot + 1 (EB_MAX_ACTIONS 320 < 1024; the legacy << 8 below
+      // overflows into the parent byte for slots >= 255).
+      play_eb_dfs(w, gr, w->eb_natural ? branch_id * 1024 + (uint64_t)(s + 1)
+                                       : (branch_id << 8) | (uint64_t)(s + 1));
       game_copy(gr->game, saved_game);
       atomic_fetch_add_explicit(&g_eb_dfs_game_copies, 1,
                                 memory_order_relaxed);
@@ -7307,7 +7525,8 @@ void play_autoplay_game_or_game_pair(AutoplayWorker *autoplay_worker,
   // a small fork tree (forks at OPP_FIRST/OPP_CLOSEST/OPP_MID(is_pass) and
   // full fan-out at TARGET) and emits one record per leaf at the target.
   if (autoplay_worker->shared_data->eb_branch_active &&
-      autoplay_worker->shared_data->pass_cycle_table != NULL) {
+      (autoplay_worker->shared_data->pass_cycle_table != NULL ||
+       autoplay_worker->eb_natural)) {
     // Pin starter to P1 (index 0) so the on-turn player at the target turn
     // always matches the auto-derived rare_target_player. With alternating
     // starter, half of pairs would have wrong-parity on-turn at target and
