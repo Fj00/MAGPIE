@@ -1340,6 +1340,11 @@ typedef struct AutoplayWorker {
   // same draws (paired comparison).
   char ob_force_rack[16];
   char ob_force_opening[48];
+  // Optional task-file line 3 (2026-11-30, spread-rule test): a CGP to start every
+  // game from instead of the empty board. Player 0 = the CGP's player on turn, with
+  // line 1's rack; player 1's rack is drawn from the remaining tiles with the game's
+  // seed (paired across moves); line 2's move is forced on turn 0.
+  char ob_start_cgp[1024];
   bool ob_active;
   Move ob_forced_move;
   bool ob_forced_move_ready;
@@ -1480,6 +1485,7 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
   autoplay_worker->ob_active = false;
   autoplay_worker->ob_force_rack[0] = '\0';
   autoplay_worker->ob_force_opening[0] = '\0';
+  autoplay_worker->ob_start_cgp[0] = '\0';
   autoplay_worker->ob_forced_move_ready = false;
   const char *ob_taskfile = getenv("MAGPIE_OB_TASKFILE");
   if (ob_taskfile && ob_taskfile[0] != '\0') {
@@ -1498,6 +1504,11 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
           autoplay_worker->ob_force_opening, "\r\n")] = '\0';
       autoplay_worker->ob_active = autoplay_worker->ob_force_rack[0] != '\0' &&
                                    autoplay_worker->ob_force_opening[0] != '\0';
+      if (fgets(autoplay_worker->ob_start_cgp,
+                sizeof(autoplay_worker->ob_start_cgp), tf)) {
+        autoplay_worker->ob_start_cgp[strcspn(autoplay_worker->ob_start_cgp,
+                                              "\r\n")] = '\0';
+      }
     }
     fclose(tf);
     if (!autoplay_worker->ob_active) {
@@ -2883,6 +2894,30 @@ void game_runner_start(AutoplayWorker *autoplay_worker, GameRunner *game_runner,
   // Forced opening: player 0 starts with the forced rack, drawn from the full
   // bag (nothing drawn yet), then player 1 draws normally from the same seeded
   // bag -- identical for every forced move that uses the same tiles.
+  if (!used_forced_rack && autoplay_worker->ob_active &&
+      autoplay_worker->ob_start_cgp[0] != '\0') {
+    // Start position from task-file line 3: board, scores and scoreless-turn count
+    // from the CGP; player 0 (on turn) holds line 1's rack (the CGP's racks field
+    // must be "<rack>/"); player 1 draws from the remaining tiles after reseeding
+    // the bag with this game's seed, so game k is the same for every forced move.
+    ErrorStack *es = error_stack_create();
+    game_load_cgp(game, autoplay_worker->ob_start_cgp, es);
+    if (!error_stack_is_empty(es)) {
+      log_fatal("forced start: cannot load CGP '%s'", autoplay_worker->ob_start_cgp);
+    }
+    error_stack_destroy(es);
+    if (game_get_player_on_turn_index(game) != 0) {
+      log_fatal("forced start: CGP player on turn must be player 0");
+    }
+    Rack *r0 = player_get_rack(game_get_player(game, 0));
+    if (rack_get_total_letters(r0) == 0) {
+      log_fatal("forced start: CGP racks field must carry the mover's rack '%s'",
+                autoplay_worker->ob_force_rack);
+    }
+    game_seed(game, game_runner->seed);
+    draw_to_full_rack(game, 1);
+    used_forced_rack = true;
+  }
   if (!used_forced_rack && autoplay_worker->ob_active) {
     game_set_starting_player_index(game, 0);
     const int drawn =
