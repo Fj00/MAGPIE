@@ -184,6 +184,15 @@ static _Atomic uint64_t g_s2_pass_kept_only = 0;  // pass kept: no other legal m
 static _Atomic uint64_t g_s2_rack_missing = 0;    // rack not in the table (pass removed)
 static _Atomic uint64_t g_s2_tie_sets = 0;        // picks with >= 2 moves within delta
 static _Atomic uint64_t g_s2_tie_changed = 0;     // ... where the spread model changed it
+// Spread rules (2026-11-30, bots/winpct iteration-3 notes 6b; measured by paired playouts on
+// 3,827 self-play positions; the Woogles bot's vbot_server.py SPREAD_LO/HI/PASS_SPREAD_LO):
+//   MAGPIE_SPREAD_RULE_LO=0.01 / MAGPIE_SPREAD_RULE_HI=0.99: when the picked move's win% is below
+//     LO or above HI, the bag's spread model picks among ALL strategy-2 candidates;
+//   MAGPIE_SPREAD_PASS_LO=0.10: when the picked move is a pass below this win%, likewise.
+// Unset = off (defaults -1 / 2 / -1). Need MAGPIE_PICK_STRATEGY2=1 (its candidate list).
+static float g_sr_lo = -1.0f, g_sr_hi = 2.0f, g_sr_pass_lo = -1.0f;
+static bool g_sr_on = false;
+static _Atomic uint64_t g_sr_changed = 0;         // picks the spread rules changed
 static _Atomic uint64_t g_s2_picks = 0;
 
 // 7 sorted tile indices (blank 0, A..Z 1..26) packed 5 bits each; never 0
@@ -207,6 +216,18 @@ static const S2RackEntry *s2_rack_lookup(const uint8_t *idx, int len) {
 static void s2_load(void) {
   const char *e = getenv("MAGPIE_PICK_STRATEGY2");
   g_s2_on = (e && e[0] == '1') ? 1 : 0;
+  const char *srl = getenv("MAGPIE_SPREAD_RULE_LO");
+  const char *srh = getenv("MAGPIE_SPREAD_RULE_HI");
+  const char *srp = getenv("MAGPIE_SPREAD_PASS_LO");
+  if (srl && srl[0]) g_sr_lo = (float)atof(srl);
+  if (srh && srh[0]) g_sr_hi = (float)atof(srh);
+  if (srp && srp[0]) g_sr_pass_lo = (float)atof(srp);
+  g_sr_on = g_sr_lo >= 0.0f || g_sr_hi <= 1.0f || g_sr_pass_lo >= 0.0f;
+  if (g_sr_on && !g_s2_on)
+    log_fatal("MAGPIE_SPREAD_RULE_* / MAGPIE_SPREAD_PASS_LO need MAGPIE_PICK_STRATEGY2=1");
+  if (g_sr_on)
+    fprintf(stderr, "spread rules: win%% < %.3f or > %.3f -> spread pick; pass at win%% < %.3f "
+            "-> spread pick\n", g_sr_lo, g_sr_hi, g_sr_pass_lo);
   if (!g_s2_on) return;
   e = getenv("MAGPIE_TIE_DELTA");
   if (e && e[0]) g_s2_delta = (float)atof(e);
@@ -3854,6 +3875,11 @@ for (int src = 0; src < 2; src++) {
                 "changed the pick %llu (%.2f%%)\n", (unsigned long long)sp,
                 (unsigned long long)ts, sp ? 100.0 * (double)ts / (double)sp : 0.0,
                 (unsigned long long)tc, sp ? 100.0 * (double)tc / (double)sp : 0.0);
+        if (g_sr_on) {
+          const uint64_t sc = atomic_load_explicit(&g_sr_changed, memory_order_relaxed);
+          fprintf(stderr, "spread rules: changed the pick %llu (%.2f%% of picks)\n",
+                  (unsigned long long)sc, sp ? 100.0 * (double)sc / (double)sp : 0.0);
+        }
         fprintf(stderr, "strategy2: pass removed -- bingo playable %llu, close game %llu, "
                 "rack value < cutoff %llu, rack not in table %llu; kept (only move) %llu\n",
                 (unsigned long long)atomic_load_explicit(&g_s2_pass_no_bingo, memory_order_relaxed),
@@ -4916,6 +4942,41 @@ static const Move *vmodel_endgame_pick_move(Game *game,
       }
       if (pick && pick != best_move) {
         atomic_fetch_add_explicit(&g_s2_tie_changed, 1, memory_order_relaxed);
+        best_move = pick;
+        best_win = pick_p;
+      }
+    }
+  }
+  // Spread rules (see g_sr_*): decided games by the spread model over ALL candidates; a pass
+  // at a low win% too. Not for a certain winning pass-out.
+  if (g_sr_on && s2_mine && best_move && hmod && !pass_wins_outright && s2_n >= 2 &&
+      (best_win < g_sr_lo || best_win > g_sr_hi ||
+       (move_get_type(best_move) == GAME_EVENT_PASS && best_win < g_sr_pass_lo))) {
+    const VModelHier *smod = g_vmh_spread_by_bag[bag_key];
+    if (smod) {
+      if (!tl_vmh_tc_spr) tl_vmh_tc_spr = vmh_turn_cache_create();
+      vmh_turn_begin(tl_vmh_tc_spr, smod, rack_idx, rack_len, unseen, vmh_static_cb,
+                     (void *)sl);
+      Move *pick = NULL;
+      double pick_s = 0.0;
+      float pick_p = -1.0f;
+      for (int i = 0; i < s2_n; i++) {
+        const S2Cand *c = &s2c[i];
+        int d = c->diff;
+        if (c->kind == 0 && smod->pass_sixpass) {
+          uint8_t rc[VMH_NT] = {0};
+          for (int k = 0; k < rack_len; k++) rc[rack_idx[k]]++;
+          d = vmodel_hier_sixpass_diff(rc, unseen, c->diff);
+        }
+        const double s = vmh_turn_predict(tl_vmh_tc_spr, c->leave, c->llen, c->kind, d);
+        if (!pick || s > pick_s ||
+            (s == pick_s && (c->p > pick_p ||
+                             (c->p == pick_p && compare_moves(c->m, pick, false))))) {
+          pick = c->m; pick_s = s; pick_p = c->p;
+        }
+      }
+      if (pick && pick != best_move) {
+        atomic_fetch_add_explicit(&g_sr_changed, 1, memory_order_relaxed);
         best_move = pick;
         best_win = pick_p;
       }
