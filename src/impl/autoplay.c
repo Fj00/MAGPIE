@@ -4298,6 +4298,96 @@ static const Move *vmodel_pick_top_move(AutoplayWorker *autoplay_worker,
   return best_move;
 }
 
+// MAGPIE_VMODEL_TURN_MEMO=1 (2026-11-29): memo of vmodel_pick_top_move's choice per
+// (game turn, rack). On an empty board the pick is a pure function of the turn and
+// the mover's rack -- unseen = full bag minus the rack, score diff 0 (only passes and
+// exchanges happened), no randomness, ties broken by the equity sort -- so the first
+// result is stored and every later call with the same (turn, rack) copies it instead
+// of running movegen + scoring. In natural EB runs ~92% of games end on the T1 pick,
+// so this removes most of the sampling cost. Results are identical by construction;
+// the same-seed A/B (rows and final.csv) is the check. Lock-free open addressing:
+// the key is CAS-claimed, the move written, then `ready` released; a reader that
+// finds the key but not ready just computes (a miss). Inserts stop at half full.
+#define TM_SLOTS_LOG2 24
+#define TM_SLOTS (1u << TM_SLOTS_LOG2)
+typedef struct {
+  _Atomic uint64_t key;
+  _Atomic int ready;
+  Move move;
+} TurnMemoSlot;
+static TurnMemoSlot *g_tm = NULL;
+static int g_tm_on = 0;
+static pthread_once_t g_tm_once = PTHREAD_ONCE_INIT;
+static _Atomic uint64_t g_tm_hits = 0, g_tm_misses = 0, g_tm_inserts = 0,
+                        g_tm_refused = 0;
+static void turn_memo_init(void) {
+  const char *e = getenv("MAGPIE_VMODEL_TURN_MEMO");
+  if (!(e && e[0] == '1')) return;
+  g_tm = calloc(TM_SLOTS, sizeof(TurnMemoSlot));
+  if (!g_tm) log_fatal("MAGPIE_VMODEL_TURN_MEMO: cannot allocate the memo table");
+  g_tm_on = 1;
+  fprintf(stderr, "vmodel turn memo: on (%u slots)\n", TM_SLOTS);
+}
+static inline uint64_t tm_hash(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+static const Move *vmodel_turn_memo_pick(AutoplayWorker *autoplay_worker,
+                                         GameRunner *game_runner) {
+  pthread_once(&g_tm_once, turn_memo_init);
+  const int game_turn = game_runner->turn_number + 1;
+  Game *game = game_runner->game;
+  if (!g_tm_on || !game_runner->shared_data->vmodel_any_loaded || game_turn < 1 ||
+      game_turn > 6 || board_get_tiles_played(game_get_board(game)) != 0)
+    return vmodel_pick_top_move(autoplay_worker, game_runner);
+  const int on = game_get_player_on_turn_index(game);
+  uint8_t ri[16];
+  const int rl = vmodel_extract_rack_indices(
+      player_get_rack(game_get_player(game, on)), ri, 16);
+  if (rl < 1 || rl > RACK_SIZE) return vmodel_pick_top_move(autoplay_worker, game_runner);
+  uint64_t key = (uint64_t)game_turn << 40;
+  for (int k = 0; k < rl; k++) key |= (uint64_t)(ri[k] + 1) << (5 * k);
+  const uint64_t mask = TM_SLOTS - 1;
+  uint64_t h = tm_hash(key) & mask;
+  for (uint64_t probe = 0; probe < TM_SLOTS; probe++, h = (h + 1) & mask) {
+    const uint64_t k = atomic_load_explicit(&g_tm[h].key, memory_order_acquire);
+    if (k == 0) break;
+    if (k != key) continue;
+    if (!atomic_load_explicit(&g_tm[h].ready, memory_order_acquire)) break;
+    atomic_fetch_add_explicit(&g_tm_hits, 1, memory_order_relaxed);
+    MoveList *ml = autoplay_worker->eb_move_list ? autoplay_worker->eb_move_list
+                                                 : autoplay_worker->move_lists[on];
+    Move *spare = move_list_get_spare_move(ml);
+    move_copy(spare, &g_tm[h].move);
+    return spare;
+  }
+  atomic_fetch_add_explicit(&g_tm_misses, 1, memory_order_relaxed);
+  const Move *m = vmodel_pick_top_move(autoplay_worker, game_runner);
+  if (!m) return m;
+  if (atomic_load_explicit(&g_tm_inserts, memory_order_relaxed) >= TM_SLOTS / 2) {
+    atomic_fetch_add_explicit(&g_tm_refused, 1, memory_order_relaxed);
+    return m;
+  }
+  h = tm_hash(key) & mask;
+  for (uint64_t probe = 0; probe < TM_SLOTS; probe++, h = (h + 1) & mask) {
+    uint64_t k = atomic_load_explicit(&g_tm[h].key, memory_order_acquire);
+    if (k == key) break;  // another thread has it (or is writing it)
+    if (k == 0) {
+      uint64_t zero = 0;
+      if (atomic_compare_exchange_strong(&g_tm[h].key, &zero, key)) {
+        move_copy(&g_tm[h].move, m);
+        atomic_store_explicit(&g_tm[h].ready, 1, memory_order_release);
+        atomic_fetch_add_explicit(&g_tm_inserts, 1, memory_order_relaxed);
+        break;
+      }
+      if (zero == key) break;  // lost the race to the same key
+    }
+  }
+  return m;
+}
+
 // Endgame chain pick: at a PRE-endgame rollout state (bag not yet empty), score
 // every legal move with the V-model for the CURRENT unseen bag and return the
 // win%-argmax — replacing HastyBot's equity pick. Unlike vmodel_pick_top_move
@@ -5232,7 +5322,7 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
     move = try_vmodel_picks_pick(autoplay_worker, game_runner);
   }
   if (!move) {
-    move = vmodel_pick_top_move(autoplay_worker, game_runner);
+    move = vmodel_turn_memo_pick(autoplay_worker, game_runner);  // memo off -> the picker
   }
   // EB post-target turns once tiles are down (2026-10-22): the bag 8-91 models
   // (MAGPIE_VMODEL_BAGS) pick, with the same picker as the endgame chain's
@@ -5802,6 +5892,13 @@ void print_current_status(AutoplayWorker *autoplay_worker,
     const uint64_t leaves =
         atomic_exchange_explicit(&g_eb_leaves_emitted, 0,
                                  memory_order_relaxed);
+    if (g_tm_on) {  // MAGPIE_VMODEL_TURN_MEMO (cumulative)
+      fprintf(stderr, "vmodel turn memo: hits %llu misses %llu entries %llu refused %llu\n",
+              (unsigned long long)atomic_load_explicit(&g_tm_hits, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_tm_misses, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_tm_inserts, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_tm_refused, memory_order_relaxed));
+    }
     {  // MAGPIE_EB_NATURAL progress (cumulative; not reset)
       uint64_t ab[6], ab_tot = 0;
       for (int i = 0; i < 6; i++) {
