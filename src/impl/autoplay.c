@@ -790,6 +790,11 @@ typedef struct AutoplaySharedData {
   // fill playouts' picker -- instead of HastyBot. The empty board already uses the
   // turn models (MAGPIE_VMODEL_PATHS); no model below 8 unseen -> HastyBot endgame.
   int selfplay_vmodel;
+  // MAGPIE_SELFPLAY_VMODEL_PLAYER=0|1 (2026-12-01): with MAGPIE_SELFPLAY_VMODEL=1, only that
+  // seat is played by the models (turn models on the empty board, bag models after); the other
+  // seat stays HastyBot for the whole game. -1 (default) = both seats. For paired
+  // model-vs-HastyBot strength tests (autoplay -gp true): same tiles, seats swapped.
+  int selfplay_vmodel_player;
   // MAGPIE_TRAJECTORY_MIN_BAG=N (2026-10-27): record only rows at bag >= N and END
   // the game as soon as the bag drops below N. Its rows are committed with
   // eventual_outcome -1 / final_spread 0: these runs only feed position pools
@@ -2291,11 +2296,18 @@ autoplay_shared_data_create(const AutoplayArgs *args, int num_autoplay_threads,
   {
     const char *e = getenv("MAGPIE_SELFPLAY_VMODEL");
     shared_data->selfplay_vmodel = (e && e[0] == '1') ? 1 : 0;
+    e = getenv("MAGPIE_SELFPLAY_VMODEL_PLAYER");
+    shared_data->selfplay_vmodel_player = (e && e[0]) ? atoi(e) : -1;
+    if (shared_data->selfplay_vmodel_player > 1) shared_data->selfplay_vmodel_player = -1;
     e = getenv("MAGPIE_TRAJECTORY_MIN_BAG");
     shared_data->traj_min_bag = (e && e[0]) ? atoi(e) : 0;
     if (shared_data->selfplay_vmodel || shared_data->traj_min_bag > 0) {
-      fprintf(stderr, "selfplay: models play regular games %s; record bag >= %d%s\n",
+      fprintf(stderr, "selfplay: models play regular games %s%s; record bag >= %d%s\n",
               shared_data->selfplay_vmodel ? "ON (MAGPIE_SELFPLAY_VMODEL=1)" : "off",
+              !shared_data->selfplay_vmodel ? "" :
+              shared_data->selfplay_vmodel_player < 0 ? " for both seats" :
+              shared_data->selfplay_vmodel_player == 0 ? " for seat 0 only (seat 1 = HastyBot)" :
+                                                         " for seat 1 only (seat 0 = HastyBot)",
               shared_data->traj_min_bag,
               shared_data->traj_min_bag > 0 ? ", game ends below it (outcome -1)" : "");
     }
@@ -5414,10 +5426,17 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
   // Precomputed picks table tried FIRST (~200ns binary-search lookup),
   // inference fallback (movegen + per-move scoring) tried SECOND
   // (~tens of µs per call). Both gated identically.
-  if (!move) {
+  // MAGPIE_SELFPLAY_VMODEL_PLAYER (2026-12-01): in a model-vs-HastyBot pair the other seat
+  // gets no model pick at all -- neither the turn models here nor the bag models below.
+  const bool vmodel_seat =
+      !(game_runner->shared_data->selfplay_vmodel &&
+        game_runner->shared_data->selfplay_vmodel_player >= 0 &&
+        game_get_player_on_turn_index(game) !=
+            game_runner->shared_data->selfplay_vmodel_player);
+  if (!move && vmodel_seat) {
     move = try_vmodel_picks_pick(autoplay_worker, game_runner);
   }
-  if (!move) {
+  if (!move && vmodel_seat) {
     move = vmodel_turn_memo_pick(autoplay_worker, game_runner);  // memo off -> the picker
   }
   // EB post-target turns once tiles are down (2026-10-22): the bag 8-91 models
@@ -5427,7 +5446,8 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
   // as in the fill. Own full-size list (eb_post_move_list), see its comment.
   // MAGPIE_SELFPLAY_VMODEL=1: the same hook drives regular self-play games.
   if (!move &&
-      (game_runner->eb_active || game_runner->shared_data->selfplay_vmodel) &&
+      (game_runner->eb_active ||
+       (game_runner->shared_data->selfplay_vmodel && vmodel_seat)) &&
       autoplay_worker->eb_post_move_list &&
       board_get_tiles_played(game_get_board(game)) != 0) {
     move = vmodel_endgame_pick_move(
