@@ -512,6 +512,11 @@ typedef struct BAISampleArgs {
   bai_sampling_rule_t sampling_rule;
   bai_threshold_t threshold;
   double cutoff;
+  // BAIOptions.challenger_func / _ctx (NULL = the built-in top-two challenger)
+  int (*challenger_func)(void *ctx, int astar_index);
+  void *challenger_ctx;
+  // BAIOptions.leader_func (live36; NULL = astar leads the round)
+  int (*leader_func)(void *ctx, int astar_index);
 } BAISampleArgs;
 
 // Quantizes a value into the fixed-point integer domain the arm accumulators
@@ -827,6 +832,26 @@ static inline void bai_schedule_top_two_arms(const BAISampleArgs *args,
                                              int *arm_indices) {
   const BAISyncData *bai_sync_data = args->bai_sync_data;
   const int astar_arm_index = bai_sync_data->astar_index;
+  // 2026-12-18 heatpick epsilon-good race (BAIOptions.challenger_func): its challenger, half
+  // the round each
+  if (args->challenger_func != NULL) {
+    // 2026-12-19 live36: leader_func's arm (the caller's leader) takes astar's half
+    int lead = astar_arm_index;
+    if (args->leader_func != NULL) {
+      const int l = args->leader_func(args->challenger_ctx, astar_arm_index);
+      if (l >= 0 && l < bai_sync_data->num_arms) {
+        lead = l;
+      }
+    }
+    const int ext = args->challenger_func(args->challenger_ctx, astar_arm_index);
+    if (lead >= 0 && ext >= 0 && ext < bai_sync_data->num_arms && ext != lead) {
+      const int lead_count = num_samples / 2;
+      for (int slot = 0; slot < num_samples; slot++) {
+        arm_indices[slot] = (slot < lead_count) ? lead : ext;
+      }
+      return;
+    }
+  }
   const int challenger_arm_index =
       bai_schedule_challenger(bai_sync_data, args->rvs, astar_arm_index);
   const BAIArmDatum *astar_arm_datum =
@@ -1656,6 +1681,9 @@ bai_sample_args_create(BAISyncData *sync_data, RandomVariables *rvs,
       .sampling_rule = bai_options->sampling_rule,
       .threshold = bai_options->threshold,
       .cutoff = bai_options->cutoff,
+      .challenger_func = bai_options->challenger_func,
+      .challenger_ctx = bai_options->challenger_ctx,
+      .leader_func = bai_options->leader_func,
   };
   return sample_args;
 }

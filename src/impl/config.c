@@ -89,6 +89,8 @@
 #include "move_gen.h"
 #include "move_gen_base.h"
 #include "move_gen_threats.h"
+#include "heat_census.h"
+#include "heat_pick.h"
 #include "peg.h"
 #include "play_chooser.h"
 #include "rack_draw.h"
@@ -100,6 +102,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2114,6 +2117,33 @@ static void help_entry_fill(const Config *config, int token,
              "number given, up to 100, as shmoves shows moves but without the "
              "leave and equity columns. Supports only the classic game "
              "variant.";
+      break;
+    case ARG_TOKEN_HEATMAP:
+      usages[0] = "<opp|self|both>";
+      usages[1] = "<opp|self|both> <moves>";
+      examples[0] = "opp";
+      examples[1] = "both 8G_QAT,ex_OQ,pass";
+      text = "Prints board heat maps, one JSON line per move and kind, for "
+             "the position after each given move of the player on turn "
+             "(comma-separated, '_' for the space; none or '-' for the "
+             "position as it is). 'opp' is the opponent's next rack, drawn "
+             "from the tiles unseen to the player on turn; 'self' is the "
+             "player's leave plus the tiles they draw. Over every rack, with "
+             "the number of ways to draw it as its weight, it gives per "
+             "square the probability that some play, some bingo, or the best "
+             "play by score plus leave puts a tile there, with the most "
+             "likely best replies. Supports only the classic game variant.";
+      break;
+    case ARG_TOKEN_HEATPICK:
+      usages[0] = "";
+      examples[0] = "";
+      text = "Runs the heat-map move picker on the current position for the "
+             "player on turn and prints, tab-separated, every move it ranks "
+             "and every candidate it plays out, then its pick. The picker's "
+             "settings come from the environment, as in autoplay: "
+             "MAGPIE_HEAT_PICK_MODE (ply3 or shift), _ROOT, _K, _SAMPLES, "
+             "_RACKS, _SCREEN, _OPP, _PRIOR, _ETYP, and the bag models from "
+             "MAGPIE_VMODEL_BAGS. Supports only the classic game variant.";
       break;
     case ARG_TOKEN_SHOW_ENDGAME:
       usages[0] = "[<pv_index>]";
@@ -4486,6 +4516,261 @@ void config_fill_endgame_args(Config *config, EndgameArgs *endgame_args) {
       /*external_deadline_ns=*/0, /*actual_move=*/NULL, endgame_args);
 }
 
+// ---- live solve progress for the dashboard --------------------------------
+// 2026-12-14 (user: "there needs to be insight into the preendgame solver and
+// endgame solver, can they have a horserace with sorted win % and spread or
+// iterations and show candidates on the board like the other stages"): with
+// MAGPIE_SOLVE_PROGRESS=<path>, the peg and endgame commands write a JSON
+// snapshot of the solve to <path> every 250 ms (tmp + rename) and once at the
+// end. Observation only: peg's poll is filled whether or not it is read, and
+// the endgame is read through its pull accessors (endgame.h "Live analysis
+// interface"), which never change the search. The endgame leaderboard holds
+// -etopk moves (1 by default: the leader); every move that has led keeps its
+// last value and the depth that value came from.
+enum { SOLVE_LIVE_EG_MOVES = 128, SOLVE_LIVE_TEXT = 96 };
+
+typedef struct SolveLiveEgMove {
+  uint64_t tiny;
+  int32_t value;
+  int depth;
+  char text[SOLVE_LIVE_TEXT];
+} SolveLiveEgMove;
+
+typedef struct SolveLive {
+  Config *config;
+  const char *path;
+  bool endgame;
+  int64_t start_ns;
+  _Atomic bool stop;
+  pthread_t thread;
+  SolveLiveEgMove moves[SOLVE_LIVE_EG_MOVES];
+  int n_moves;
+} SolveLive;
+
+static void solve_live_move_text(const Game *game, uint64_t tiny, char *out) {
+  SmallMove sm = {0};
+  sm.tiny_move = tiny;
+  Move move;
+  small_move_to_move(&move, &sm, game_get_board(game));
+  StringBuilder *sb = string_builder_create();
+  string_builder_add_move(sb, game_get_board(game), &move, game_get_ld(game),
+                          false);
+  snprintf(out, SOLVE_LIVE_TEXT, "%s", string_builder_peek(sb));
+  string_builder_destroy(sb);
+}
+
+static int solve_live_cmp(const void *a, const void *b) {
+  const SolveLiveEgMove *x = a;
+  const SolveLiveEgMove *y = b;
+  if (x->depth != y->depth) {
+    return y->depth - x->depth;
+  }
+  return (y->value > x->value) - (y->value < x->value);
+}
+
+static void solve_live_endgame_json(SolveLive *sl, StringBuilder *sb) {
+  Config *config = sl->config;
+  EndgameCtx *ctx = config->endgame_ctx;
+  int depth = 0, roots_done = 0, roots_total = 0, ply2_done = 0, ply2_total = 0;
+  uint64_t nodes = 0;
+  char pv[SOLVE_LIVE_TEXT * 8] = "";
+  int32_t pv_value = 0;
+  int pv_len = 0;
+  // The ctx is reused across solves; its counters and leaderboard are reset
+  // in the solve's first microseconds (endgame.c ctx setup), so the first
+  // 50 ms are not read: they could still hold the previous position's moves.
+  if (ctx != NULL && ctimer_monotonic_ns() - sl->start_ns > 50000000) {
+    endgame_ctx_get_progress(ctx, &depth, &roots_done, &roots_total,
+                             &ply2_done, &ply2_total);
+    nodes = endgame_ctx_get_nodes_searched(ctx);
+    EndgameLivePvSnapshot top[16];
+    const int k = endgame_ctx_get_live_top_k_pvs(ctx, 0, top, 16);
+    for (int top_idx = 0; top_idx < k; top_idx++) {
+      int slot = -1;
+      for (int move_idx = 0; move_idx < sl->n_moves; move_idx++) {
+        if (sl->moves[move_idx].tiny == top[top_idx].root_tiny) {
+          slot = move_idx;
+          break;
+        }
+      }
+      if (slot < 0 && sl->n_moves < SOLVE_LIVE_EG_MOVES) {
+        slot = sl->n_moves++;
+        sl->moves[slot].tiny = top[top_idx].root_tiny;
+        solve_live_move_text(config->game, top[top_idx].root_tiny,
+                             sl->moves[slot].text);
+      }
+      if (slot >= 0 && depth >= sl->moves[slot].depth) {
+        sl->moves[slot].value = top[top_idx].value;
+        sl->moves[slot].depth = depth;
+      }
+    }
+  }
+  // The best line of the deepest completed depth, from whichever worker
+  // completed it (endgame.c sets it per depth for every worker). The main
+  // worker's live counters and leaderboard above can stall: with helpers, a
+  // helper often finishes the deeper depths first and the main worker is
+  // interrupted before completing any root there. A depth reported as
+  // MAX_SEARCH_DEPTH ("root_pure") is the exact minimax value.
+  int done_depth = 0;
+  uint64_t line[MAX_SEARCH_DEPTH];
+  endgame_results_lock(config->endgame_results, ENDGAME_RESULT_BEST);
+  const PVLine *best =
+      endgame_results_get_pvline(config->endgame_results, ENDGAME_RESULT_BEST);
+  if (best != NULL && best->num_moves > 0) {
+    done_depth =
+        endgame_results_get_depth(config->endgame_results, ENDGAME_RESULT_BEST);
+    pv_value =
+        endgame_results_get_value(config->endgame_results, ENDGAME_RESULT_BEST);
+    pv_len = best->num_moves < MAX_SEARCH_DEPTH ? best->num_moves
+                                                : MAX_SEARCH_DEPTH;
+    for (int ply = 0; ply < pv_len; ply++) {
+      line[ply] = best->moves[ply].tiny_move;
+    }
+  }
+  endgame_results_unlock(config->endgame_results, ENDGAME_RESULT_BEST);
+  if (pv_len > 0) {
+    int slot = -1;
+    for (int move_idx = 0; move_idx < sl->n_moves; move_idx++) {
+      if (sl->moves[move_idx].tiny == line[0]) {
+        slot = move_idx;
+        break;
+      }
+    }
+    if (slot < 0 && sl->n_moves < SOLVE_LIVE_EG_MOVES) {
+      slot = sl->n_moves++;
+      sl->moves[slot].tiny = line[0];
+      solve_live_move_text(config->game, line[0], sl->moves[slot].text);
+    }
+    if (slot >= 0 && done_depth >= sl->moves[slot].depth) {
+      sl->moves[slot].value = pv_value;
+      sl->moves[slot].depth = done_depth;
+    }
+  } else if (ctx != NULL && ctimer_monotonic_ns() - sl->start_ns > 50000000) {
+    pv_len = endgame_ctx_get_live_pv(ctx, 0, line, MAX_SEARCH_DEPTH, &pv_value);
+  }
+  {
+    if (pv_len > 0) {
+      Game *pv_game = game_duplicate(config->game);
+      StringBuilder *text = string_builder_create();
+      for (int ply = 0; ply < pv_len; ply++) {
+        SmallMove sm = {0};
+        sm.tiny_move = line[ply];
+        Move move;
+        small_move_to_move(&move, &sm, game_get_board(pv_game));
+        if (ply > 0) {
+          string_builder_add_string(text, " | ");
+        }
+        string_builder_add_move(text, game_get_board(pv_game), &move,
+                                game_get_ld(pv_game), false);
+        play_move(&move, pv_game, NULL);
+        if (game_get_game_end_reason(pv_game) != GAME_END_REASON_NONE) {
+          break;
+        }
+      }
+      snprintf(pv, sizeof(pv), "%s", string_builder_peek(text));
+      string_builder_destroy(text);
+      game_destroy(pv_game);
+    }
+  }
+  qsort(sl->moves, sl->n_moves, sizeof(sl->moves[0]), solve_live_cmp);
+  string_builder_add_formatted_string(
+      sb,
+      ",\"depth\":%d,\"doneDepth\":%d,\"maxDepth\":%d,\"rootsDone\":%d,"
+      "\"rootsTotal\":%d,\"nodes\":%llu,\"topk\":%d,\"pvValue\":%d,\"pv\":",
+      depth, done_depth, config->endgame_plies, roots_done, roots_total,
+      (unsigned long long)nodes, config->endgame_top_k, (int)pv_value);
+  string_builder_add_json_string(sb, pv);
+  string_builder_add_string(sb, ",\"moves\":[");
+  for (int move_idx = 0; move_idx < sl->n_moves; move_idx++) {
+    string_builder_add_string(sb, move_idx ? ",{\"move\":" : "{\"move\":");
+    string_builder_add_json_string(sb, sl->moves[move_idx].text);
+    string_builder_add_formatted_string(sb, ",\"value\":%d,\"depth\":%d}",
+                                        (int)sl->moves[move_idx].value,
+                                        sl->moves[move_idx].depth);
+  }
+  string_builder_add_string(sb, "]");
+}
+
+// peg.c (2026-12-17 dashboard maps).
+void peg_maps_start(void);
+void peg_maps_stop(void);
+void peg_maps_write(PegPoll *poll, const Game *game, const char *path);
+
+static void solve_live_write(SolveLive *sl, bool final) {
+  StringBuilder *sb = string_builder_create();
+  string_builder_add_formatted_string(
+      sb, "{\"kind\":\"%s\",\"secs\":%.3f,\"final\":%s",
+      sl->endgame ? "endgame" : "peg",
+      (double)(ctimer_monotonic_ns() - sl->start_ns) / 1e9,
+      final ? "true" : "false");
+  if (sl->endgame) {
+    solve_live_endgame_json(sl, sb);
+  } else {
+    char *json = peg_poll_get_json(sl->config->peg_poll, sl->config->game);
+    string_builder_add_string(sb, ",\"poll\":");
+    string_builder_add_string(sb, json);
+    free(json);
+    // 2026-12-17: peg's per-candidate reply / answer maps (peg.c peg_maps_*),
+    // next to the JSON as <path>.maps. Display only.
+    char maps_path[1024];
+    snprintf(maps_path, sizeof(maps_path), "%s.maps", sl->path);
+    peg_maps_write(sl->config->peg_poll, sl->config->game, maps_path);
+  }
+  string_builder_add_string(sb, "}\n");
+  char tmp[1024];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", sl->path);
+  FILE *f = fopen(tmp, "w");
+  if (f != NULL) {
+    fputs(string_builder_peek(sb), f);
+    fclose(f);
+    rename(tmp, sl->path);
+  }
+  string_builder_destroy(sb);
+}
+
+static void *solve_live_thread(void *arg) {
+  SolveLive *sl = arg;
+  while (!atomic_load(&sl->stop)) {
+    solve_live_write(sl, false);
+    for (int nap = 0; nap < 25 && !atomic_load(&sl->stop); nap++) {
+      ctime_nap(0.01);
+    }
+  }
+  return NULL;
+}
+
+// Starts the writer when MAGPIE_SOLVE_PROGRESS is set; NULL otherwise.
+static SolveLive *solve_live_start(Config *config, bool endgame) {
+  const char *path = getenv("MAGPIE_SOLVE_PROGRESS");
+  if (path == NULL || path[0] == '\0') {
+    return NULL;
+  }
+  SolveLive *sl = calloc(1, sizeof(SolveLive));
+  sl->config = config;
+  sl->path = path;
+  sl->endgame = endgame;
+  sl->start_ns = ctimer_monotonic_ns();
+  if (!endgame) {
+    peg_maps_start();
+  }
+  atomic_store(&sl->stop, false);
+  cpthread_create(&sl->thread, solve_live_thread, sl);
+  return sl;
+}
+
+static void solve_live_stop(SolveLive *sl) {
+  if (sl == NULL) {
+    return;
+  }
+  atomic_store(&sl->stop, true);
+  cpthread_join(sl->thread);
+  solve_live_write(sl, true);
+  if (!sl->endgame) {
+    peg_maps_stop();
+  }
+  free(sl);
+}
+
 static void impl_endgame_with_pos_args(Config *config, const char *move_text,
                                        const char *tiles,
                                        ErrorStack *error_stack) {
@@ -4528,8 +4813,10 @@ static void impl_endgame_with_pos_args(Config *config, const char *move_text,
     }
     args.actual_move = validated_moves_get_move(actual, 0);
   }
+  SolveLive *live = solve_live_start(config, /*endgame=*/true);
   endgame_solve(&config->endgame_ctx, &args, config->endgame_results,
                 error_stack);
+  solve_live_stop(live);
   if (actual && error_stack_is_empty(error_stack) &&
       !endgame_results_get_actual_move_found(config->endgame_results) &&
       thread_control_get_status(config->thread_control) !=
@@ -5226,7 +5513,9 @@ void impl_peg(Config *config, ErrorStack *error_stack) {
   // thread: each solve resets it rather than replacing it.
   peg_poll_arm(config->peg_poll);
   cpthread_mutex_unlock(&config->peg_status_mutex);
+  SolveLive *live = solve_live_start(config, /*endgame=*/false);
   config_peg(config, error_stack);
+  solve_live_stop(live);
 }
 
 // Writes the untruncated peg chart to data/pegcharts/outcomes_<ts>.txt, where
@@ -5399,6 +5688,18 @@ void config_fill_autoplay_args(const Config *config,
        any_player_uses_play_chooser)) {
     autoplay_args->num_threads = 1;
     num_worker_threads_per_sim = config->num_threads;
+  }
+  // MAGPIE_AUTOPLAY_GAMES_AT_ONCE caps how many games run at once while
+  // total_num_threads stays the whole -threads count, so each endgame/PEG
+  // solve gets total / games-at-once threads (autoplay_solver_num_threads).
+  {
+    const char *cap_env = getenv("MAGPIE_AUTOPLAY_GAMES_AT_ONCE");
+    if (cap_env != NULL) {
+      const int cap = atoi(cap_env);
+      if (cap > 0 && cap < autoplay_args->num_threads) {
+        autoplay_args->num_threads = cap;
+      }
+    }
   }
 
   // Autoplay with inference must populate the following InferenceArgs fields
@@ -6321,6 +6622,189 @@ void execute_threats(Config *config, ErrorStack *error_stack) {
 
 char *str_api_threats(Config *config, ErrorStack *error_stack) {
   return impl_threats(config, error_stack);
+}
+
+// Heat map
+
+// The lattice and leave table, built once per lexicon's leaves.
+static HeatCensusShared *heat_census_shared_cache = NULL;
+static const KLV *heat_census_shared_cache_klv = NULL;
+
+char *impl_heatmap(Config *config, ErrorStack *error_stack) {
+  if (!config_has_game_data(config)) {
+    error_stack_push(
+        error_stack, ERROR_STATUS_CONFIG_LOAD_GAME_DATA_MISSING,
+        string_duplicate("cannot run poolheat without lexicon"));
+    return empty_string();
+  }
+  config_init_game(config);
+  if (game_get_variant(config->game) != GAME_VARIANT_CLASSIC) {
+    error_stack_push(
+        error_stack, ERROR_STATUS_HEATMAP_UNSUPPORTED_GAME,
+        string_duplicate("poolheat supports only the classic game variant"));
+    return empty_string();
+  }
+  const char *kind_str = config_get_parg_value(config, ARG_TOKEN_HEATMAP, 0);
+  const char *moves_arg = config_get_parg_value(config, ARG_TOKEN_HEATMAP, 1);
+  bool do_opp = true;
+  bool do_self = true;
+  if (kind_str && strings_equal(kind_str, "opp")) {
+    do_self = false;
+  } else if (kind_str && strings_equal(kind_str, "self")) {
+    do_opp = false;
+  } else if (kind_str && !strings_equal(kind_str, "both")) {
+    error_stack_push(error_stack, ERROR_STATUS_HEATMAP_BAD_KIND,
+                     get_formatted_string(
+                         "poolheat kind must be opp, self or both, not '%s'",
+                         kind_str));
+    return empty_string();
+  }
+
+  const KLV *klv = player_get_klv(game_get_player(config->game, 0));
+  if (heat_census_shared_cache == NULL || heat_census_shared_cache_klv != klv) {
+    heat_census_shared_destroy(heat_census_shared_cache);
+    heat_census_shared_cache =
+        heat_census_shared_create(config->game, error_stack);
+    heat_census_shared_cache_klv = klv;
+    if (heat_census_shared_cache == NULL) {
+      return empty_string();
+    }
+  }
+
+  // The moves, '_' standing for the space inside each.
+  ValidatedMoves *vms = NULL;
+  char *moves_str = NULL;
+  int number_of_moves = 0;
+  // "draw:N": the position as it is, the mover's rack (their leave) plus N
+  // tiles drawn, for 'self' (the board after a move and a reply).
+  int self_draws = 0;
+  if (moves_arg && strncmp(moves_arg, "draw:", 5) == 0) {
+    self_draws = atoi(moves_arg + 5);
+    moves_arg = NULL;
+  }
+  if (moves_arg && !strings_equal(moves_arg, "-")) {
+    moves_str = string_duplicate(moves_arg);
+    for (char *ch = moves_str; *ch; ch++) {
+      if (*ch == '_') {
+        *ch = ' ';
+      }
+    }
+    vms = validated_moves_create(
+        config->game, game_get_player_on_turn_index(config->game), moves_str,
+        true, true, error_stack);
+    if (!error_stack_is_empty(error_stack)) {
+      validated_moves_destroy(vms);
+      free(moves_str);
+      return empty_string();
+    }
+    number_of_moves = validated_moves_get_number_of_moves(vms);
+  }
+  StringSplitter *labels =
+      moves_str ? split_string(moves_str, ',', true) : NULL;
+
+  StringBuilder *sb = string_builder_create();
+  Game *after = game_duplicate(config->game);
+  const int number_of_items = number_of_moves > 0 ? number_of_moves : 1;
+  for (int move_idx = 0; move_idx < number_of_items; move_idx++) {
+    const Move *move =
+        number_of_moves > 0 ? validated_moves_get_move(vms, move_idx) : NULL;
+    const char *label =
+        labels ? string_splitter_get_item(labels, move_idx) : "-";
+    for (int kind_idx = 0; kind_idx < 2; kind_idx++) {
+      if ((kind_idx == 0 && !do_opp) || (kind_idx == 1 && !do_self)) {
+        continue;
+      }
+      const HeatCensusArgs args = {
+          .game = config->game,
+          .candidate = move,
+          .kind = kind_idx == 0 ? HEAT_KIND_OPP : HEAT_KIND_SELF,
+          .number_of_threads = config_get_num_threads(config),
+          .shared = heat_census_shared_cache,
+          .self_draws = self_draws,
+      };
+      HeatCensusResult *result = malloc_or_die(sizeof(HeatCensusResult));
+      heat_census_run(&args, result, after);
+      heat_census_result_add_json(sb, result, label, after);
+      string_builder_add_char(sb, '\n');
+      free(result);
+    }
+  }
+  game_destroy(after);
+  string_splitter_destroy(labels);
+  validated_moves_destroy(vms);
+  free(moves_str);
+  return string_builder_dump_and_destroy(sb, NULL);
+}
+
+void execute_heatmap(Config *config, ErrorStack *error_stack) {
+  char *result = impl_heatmap(config, error_stack);
+  if (error_stack_is_empty(error_stack)) {
+    thread_control_print(config->thread_control, result);
+  }
+  free(result);
+}
+
+char *str_api_heatmap(Config *config, ErrorStack *error_stack) {
+  return impl_heatmap(config, error_stack);
+}
+
+// Heat pick: the heat-map move picker on the current position (2026-12-11).
+char *impl_heatpick(Config *config, ErrorStack *error_stack) {
+  if (!config_has_game_data(config)) {
+    error_stack_push(
+        error_stack, ERROR_STATUS_CONFIG_LOAD_GAME_DATA_MISSING,
+        string_duplicate("cannot run heatpick without lexicon"));
+    return empty_string();
+  }
+  config_init_game(config);
+  if (game_get_variant(config->game) != GAME_VARIANT_CLASSIC) {
+    error_stack_push(
+        error_stack, ERROR_STATUS_HEATMAP_UNSUPPORTED_GAME,
+        string_duplicate("heatpick supports only the classic game variant"));
+    return empty_string();
+  }
+  // The opponent's last move (their racks are skewed by the leave prior it
+  // implies, as in autoplay): the most recent move event, if it was theirs.
+  const Move *opponent_last_move = NULL;
+  const int mover = game_get_player_on_turn_index(config->game);
+  const GameHistory *history = config->game_history;
+  if (history) {
+    const int event_index = game_history_get_most_recent_move_event_index(history);
+    if (event_index >= 0) {
+      const GameEvent *event = game_history_get_event(history, event_index);
+      const ValidatedMoves *vms = game_event_get_vms(event);
+      if (game_event_get_player_index(event) == 1 - mover && vms &&
+          validated_moves_get_number_of_moves(vms) > 0) {
+        opponent_last_move = validated_moves_get_move(vms, 0);
+      }
+    }
+  }
+  StringBuilder *sb = string_builder_create();
+  if (opponent_last_move) {
+    string_builder_add_formatted_string(
+        sb, "heatpick\topponent's last move: %s, %d tiles\n",
+        move_get_type(opponent_last_move) == GAME_EVENT_EXCHANGE ? "exchange"
+        : move_get_type(opponent_last_move) == GAME_EVENT_PASS   ? "pass"
+                                                                 : "play",
+        move_get_tiles_played(opponent_last_move));
+  } else {
+    string_builder_add_string(
+        sb, "heatpick\topponent's last move: none (uniform opponent racks)\n");
+  }
+  heat_pick_analyze(config->game, opponent_last_move, sb);
+  return string_builder_dump_and_destroy(sb, NULL);
+}
+
+void execute_heatpick(Config *config, ErrorStack *error_stack) {
+  char *result = impl_heatpick(config, error_stack);
+  if (error_stack_is_empty(error_stack)) {
+    thread_control_print(config->thread_control, result);
+  }
+  free(result);
+}
+
+char *str_api_heatpick(Config *config, ErrorStack *error_stack) {
+  return impl_heatpick(config, error_stack);
 }
 
 // Show endgame
@@ -16372,6 +16856,8 @@ Config *config_create(const ConfigArgs *config_args, ErrorStack *error_stack) {
   cmd(ARG_TOKEN_SHOW_MOVES, "shmoves", 0, 2, show_moves_or_sim_results, generic,
       false);
   cmd(ARG_TOKEN_THREATS, "threats", 0, 2, threats, generic, false);
+  cmd(ARG_TOKEN_HEATMAP, "poolheat", 0, 2, heatmap, generic, false);
+  cmd(ARG_TOKEN_HEATPICK, "heatpick", 0, 0, heatpick, generic, false);
   cmd(ARG_TOKEN_SHOW_INFERENCE, "shinference", 0, 1, show_inference, generic,
       false);
   cmd(ARG_TOKEN_SHOW_ENDGAME, "shendgame", 0, 1, show_endgame, generic, false);
@@ -17004,6 +17490,8 @@ static void config_add_settings_to_string_builder_internal(const Config *config,
     case ARG_TOKEN_SHOW_PEG:
     case ARG_TOKEN_SHOW_HEAT_MAP:
     case ARG_TOKEN_THREATS:
+    case ARG_TOKEN_HEATMAP:
+    case ARG_TOKEN_HEATPICK:
     case ARG_TOKEN_NEXT:
     case ARG_TOKEN_PREVIOUS:
     case ARG_TOKEN_GOTO:

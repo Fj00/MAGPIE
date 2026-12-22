@@ -45,8 +45,10 @@
 #include "word_prune.h"
 #include <assert.h>
 #include <limits.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -202,6 +204,12 @@ typedef struct PegWorker {
   // released frames; nest_all chains every allocated frame for teardown.
   PegNestFrame *nest_free;
   PegNestFrame *nest_all;
+  // 2026-12-17 live dashboard maps (peg_maps_*): the move the last finished
+  // peg_inner_cascade on this worker chose. The outermost cascade of a leaf
+  // finishes last, so after it returns this is the on-turn player's choice
+  // there. Display only.
+  Move nest_pick;
+  bool nest_pick_set;
 } PegWorker;
 
 // The greedy seed does not use an endgame transposition table. Allocate the
@@ -1596,6 +1604,7 @@ typedef struct PegScenarioJob {
   int fidelity_plies;
   int injection_cap;
   int cand_idx;
+  const Move *cand; // 2026-12-17: for the dashboard maps (peg_maps_add)
   // The row of the poll that lists this job's candidate among those solved at
   // once: that of the thread that took the candidate, whichever runs this draw.
   int cand_poll_worker_idx;
@@ -1724,6 +1733,14 @@ typedef struct PegEvalCtx {
   bool interrupted;
   // The candidate's early cutoff (NULL = none), copied into collected jobs.
   PegCutoff *cutoff;
+  // 2026-12-17 live dashboard maps, set by peg_eval_leaf for the leaf just
+  // evaluated: kind 0 = the opponent's first move, kind 1 = the mover's
+  // answer to it. note_known[k]: this leaf type can tell that move (its deal
+  // counts toward the kind's average even when the move is a pass or none);
+  // note_have[k]: there was a tile placement, note_move[k]. Display only.
+  bool note_known[2];
+  bool note_have[2];
+  Move note_move[2];
 } PegEvalCtx;
 
 static bool peg_eval_should_stop(PegEvalCtx *ctx) {
@@ -2651,20 +2668,206 @@ static double peg_inner_cascade(PegWorker *worker, Game *game, int depth,
   } else {
     result = val[0];
   }
+  if (field_n > 0) {
+    worker->nest_pick = *move_list_get_move(cand_moves, idx[0]);
+    worker->nest_pick_set = true;
+  }
   peg_nest_release(worker, cframe);
   return result;
+}
+
+// ---- 2026-12-17 live dashboard maps ----------------------------------------
+// (user: "is there a way to get the same heatmap while the peg is running" /
+// "doesn't peg solve the game, so it knows where the average next bot move
+// will be"). While config.c's solve_live writer runs (MAGPIE_SOLVE_PROGRESS),
+// every evaluated deal adds, per candidate, the squares where the opponent's
+// first move (kind 0, red) and the mover's answer to it (kind 1, green) put
+// new tiles, each square credited that move's score, weighted by the deal's
+// share of the candidate (the per-ordering labeled weight). Each kind keeps
+// only the deepest fidelity it has seen for the candidate: the first deal of a
+// deeper stage clears it. Sources (peg_eval_leaf): greedy leaves give both
+// kinds (the playout's first two plies); exact endgame leaves both (the solved
+// line); nested leaves kind 0 only (the outer cascade's pick -- the mover's
+// answer there is spread over the opponent's draws), so kind 1 stays at the
+// deepest stage that had one. Display only: the search never reads it.
+enum { PEG_MAPS_MAX = 8192, PEG_MAPS_SQ = BOARD_DIM * BOARD_DIM };
+typedef struct PegMapSlot {
+  Move cand;
+  cpthread_mutex_t mu;
+  int fid[2];
+  double w[2];
+  double pts[2][PEG_MAPS_SQ];
+} PegMapSlot;
+static PegMapSlot *peg_maps = NULL;
+static atomic_int peg_maps_n;
+static atomic_bool peg_maps_on;
+static cpthread_mutex_t peg_maps_mu;
+
+// Called by the solve_live writer before the solve starts (no peg threads yet).
+void peg_maps_start(void) {
+  if (peg_maps == NULL) {
+    peg_maps = calloc_or_die(PEG_MAPS_MAX, sizeof(PegMapSlot));
+    for (int slot_idx = 0; slot_idx < PEG_MAPS_MAX; slot_idx++) {
+      cpthread_mutex_init(&peg_maps[slot_idx].mu);
+    }
+    cpthread_mutex_init(&peg_maps_mu);
+  }
+  atomic_store(&peg_maps_n, 0);
+  atomic_store(&peg_maps_on, true);
+}
+
+void peg_maps_stop(void) { atomic_store(&peg_maps_on, false); }
+
+static PegMapSlot *peg_maps_slot(const Move *cand) {
+  int n = atomic_load(&peg_maps_n);
+  for (int slot_idx = 0; slot_idx < n; slot_idx++) {
+    if (peg_move_eq(&peg_maps[slot_idx].cand, cand)) {
+      return &peg_maps[slot_idx];
+    }
+  }
+  cpthread_mutex_lock(&peg_maps_mu);
+  const int n2 = atomic_load(&peg_maps_n);
+  for (int slot_idx = n; slot_idx < n2; slot_idx++) {
+    if (peg_move_eq(&peg_maps[slot_idx].cand, cand)) {
+      cpthread_mutex_unlock(&peg_maps_mu);
+      return &peg_maps[slot_idx];
+    }
+  }
+  PegMapSlot *slot = NULL;
+  if (n2 < PEG_MAPS_MAX) {
+    slot = &peg_maps[n2];
+    slot->cand = *cand;
+    slot->fid[0] = slot->fid[1] = -1;
+    slot->w[0] = slot->w[1] = 0.0;
+    memset(slot->pts, 0, sizeof(slot->pts));
+    atomic_store(&peg_maps_n, n2 + 1);
+  }
+  cpthread_mutex_unlock(&peg_maps_mu);
+  return slot;
+}
+
+static void peg_maps_add(const PegEvalCtx *ctx, double weight) {
+  if (!atomic_load_explicit(&peg_maps_on, memory_order_relaxed) ||
+      ctx->cand == NULL || (!ctx->note_known[0] && !ctx->note_known[1])) {
+    return;
+  }
+  PegMapSlot *slot = peg_maps_slot(ctx->cand);
+  if (slot == NULL) {
+    return;
+  }
+  const int fid = ctx->fidelity_plies;
+  cpthread_mutex_lock(&slot->mu);
+  for (int kind = 0; kind < 2; kind++) {
+    if (!ctx->note_known[kind] || fid < slot->fid[kind]) {
+      continue;
+    }
+    if (fid > slot->fid[kind]) {
+      slot->fid[kind] = fid;
+      slot->w[kind] = 0.0;
+      memset(slot->pts[kind], 0, sizeof(slot->pts[kind]));
+    }
+    slot->w[kind] += weight;
+    const Move *m = &ctx->note_move[kind];
+    if (!ctx->note_have[kind] ||
+        move_get_type(m) != GAME_EVENT_TILE_PLACEMENT_MOVE) {
+      continue;
+    }
+    const double pts = weight * (double)equity_to_int(move_get_score(m));
+    const bool horiz = move_get_dir(m) == BOARD_HORIZONTAL_DIRECTION;
+    int row = move_get_row_start(m);
+    int col = move_get_col_start(m);
+    for (int tile_idx = 0; tile_idx < move_get_tiles_length(m); tile_idx++) {
+      if (move_get_tile(m, tile_idx) != PLAYED_THROUGH_MARKER &&
+          row < BOARD_DIM && col < BOARD_DIM) {
+        slot->pts[kind][row * BOARD_DIM + col] += pts;
+      }
+      if (horiz) {
+        col++;
+      } else {
+        row++;
+      }
+    }
+  }
+  cpthread_mutex_unlock(&slot->mu);
+}
+
+// Writes <path> (tmp + rename): "pmaps\t<n>", then per candidate and kind with
+// a weight "pmap" (kind 0) / "pown" (kind 1) "\t<move>\t<fidelity>\t<sq:pts,...>"
+// -- the expected points the move puts on each square (>= 0.05).
+// Only the candidates the poll lists (its leaderboard and the current stage's
+// moves) are written: stage 0 scores every move (1,099 at a bag-2 test).
+void peg_maps_write(PegPoll *poll, const Game *game, const char *path) {
+  if (peg_maps == NULL || poll == NULL) {
+    return;
+  }
+  PegPollSnapshot *snap = calloc_or_die(1, sizeof(PegPollSnapshot));
+  peg_poll_read(poll, snap);
+  StringBuilder *sb = string_builder_create();
+  const int n = atomic_load(&peg_maps_n);
+  string_builder_add_formatted_string(sb, "pmaps\t%d\n", n);
+  double pts[PEG_MAPS_SQ];
+  for (int slot_idx = 0; slot_idx < n; slot_idx++) {
+    PegMapSlot *slot = &peg_maps[slot_idx];
+    bool listed = false;
+    for (int e = 0; e < snap->n_entries && !listed; e++) {
+      listed = peg_move_eq(&snap->entries[e].move, &slot->cand);
+    }
+    for (int e = 0; e < snap->n_stage_moves && !listed; e++) {
+      listed = peg_move_eq(&snap->stage_moves[e], &slot->cand);
+    }
+    if (!listed) {
+      continue;
+    }
+    for (int kind = 0; kind < 2; kind++) {
+      cpthread_mutex_lock(&slot->mu);
+      const double w = slot->w[kind];
+      const int fid = slot->fid[kind];
+      memcpy(pts, slot->pts[kind], sizeof(pts));
+      cpthread_mutex_unlock(&slot->mu);
+      if (w <= 0.0) {
+        continue;
+      }
+      string_builder_add_string(sb, kind == 0 ? "pmap\t" : "pown\t");
+      string_builder_add_move(sb, game_get_board(game), &slot->cand,
+                              game_get_ld(game), false);
+      string_builder_add_formatted_string(sb, "\t%d\t", fid);
+      bool first = true;
+      for (int sq = 0; sq < PEG_MAPS_SQ; sq++) {
+        const double v = pts[sq] / w;
+        if (v >= 0.05) {
+          string_builder_add_formatted_string(sb, first ? "%d:%.2f" : ",%d:%.2f",
+                                              sq, v);
+          first = false;
+        }
+      }
+      string_builder_add_char(sb, '\n');
+    }
+  }
+  char tmp[1040];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  FILE *f = fopen(tmp, "w");
+  if (f != NULL) {
+    fputs(string_builder_peek(sb), f);
+    fclose(f);
+    rename(tmp, path);
+  }
+  string_builder_destroy(sb);
+  free(snap);
 }
 
 // Evaluate the leaf of one fully-resolved scenario (a specific post-cand game).
 // Returns mover's signed spread (points) — exact via endgame_solve for emptier
 // scenarios at fidelity > 0, else the greedy playout.
 static int32_t peg_eval_leaf(PegEvalCtx *ctx, Game *game) {
+  ctx->note_known[0] = ctx->note_known[1] = false;
+  ctx->note_have[0] = ctx->note_have[1] = false;
   if (peg_eval_should_stop(ctx)) {
     return 0;
   }
   // The candidate ended the game (a sixth scoreless turn): the final score is
   // the result, and there is nothing left for any model to search.
   if (game_get_game_end_reason(game) == GAME_END_REASON_CONSECUTIVE_ZEROS) {
+    ctx->note_known[0] = ctx->note_known[1] = true; // no move follows (maps)
     const Player *mover = game_get_player(game, ctx->mover_idx);
     const Player *opponent = game_get_player(game, 1 - ctx->mover_idx);
     return equity_to_int(player_get_score(mover) - player_get_score(opponent));
@@ -2687,12 +2890,21 @@ static int32_t peg_eval_leaf(PegEvalCtx *ctx, Game *game) {
           ctx->worker->nested_max_depth > 0 ? ctx->worker->nested_max_depth : 1;
       const int on_turn = game_get_player_on_turn_index(game);
       const PegStop stop = {ctx->deadline_ns, ctx->cutoff, NULL, NULL};
+      const bool via_cascade =
+          !(ctx->worker->nested_pessimistic && on_turn != ctx->mover_idx);
+      ctx->worker->nest_pick_set = false;
       double on_turn_val =
-          ctx->worker->nested_pessimistic && on_turn != ctx->mover_idx
+          !via_cascade
               ? peg_nested_best_reply(ctx->worker, game, ctx->fidelity_plies,
                                       depth, ctx->fidelity_plies, &stop)
               : peg_inner_cascade(ctx->worker, game, depth, ctx->fidelity_plies,
                                   &stop);
+      // Maps: the outer cascade's choice is the opponent's reply (kind 0).
+      if (via_cascade && on_turn != ctx->mover_idx) {
+        ctx->note_known[0] = true;
+        ctx->note_have[0] = ctx->worker->nest_pick_set;
+        ctx->note_move[0] = ctx->worker->nest_pick;
+      }
       if (ctx->worker->first_win) {
         // A first-win nested value is an average of signs: report its sign.
         on_turn_val = peg_nested_result(ctx->worker, on_turn_val);
@@ -2705,9 +2917,20 @@ static int32_t peg_eval_leaf(PegEvalCtx *ctx, Game *game) {
           game, ctx->mover_idx, ctx->worker->playout_ml, ctx->inner_top_k,
           ctx->deadline_ns, ctx->thread_control, &ctx->interrupted);
     }
-    return peg_greedy_playout(game, ctx->mover_idx, ctx->worker->playout_ml,
-                              ctx->deadline_ns, ctx->thread_control,
-                              &ctx->interrupted, ctx->shared_plies);
+    const int32_t greedy_value = peg_greedy_playout(
+        game, ctx->mover_idx, ctx->worker->playout_ml, ctx->deadline_ns,
+        ctx->thread_control, &ctx->interrupted, ctx->shared_plies);
+    // Maps: the playout's first two plies are the opponent's reply and the
+    // mover's answer (a ply left unknown = the game ended before it).
+    for (int kind = 0; kind < 2; kind++) {
+      const PegSharedPly *ply = ctx->shared_plies[kind];
+      if (ply != NULL) {
+        ctx->note_known[kind] = true;
+        ctx->note_have[kind] = ply->known && !ply->none;
+        ctx->note_move[kind] = ply->move;
+      }
+    }
+    return greedy_value;
   }
   // Exact endgame leaf. After the mover plays and draws it is the opponent's
   // turn, so the solved value is from the on-turn player's perspective; fold
@@ -2797,7 +3020,29 @@ static int32_t peg_eval_leaf(PegEvalCtx *ctx, Game *game) {
   const int32_t mover_lead =
       equity_to_int(player_get_score(me) - player_get_score(op));
   const int turn = game_get_player_on_turn_index(game);
-  return (turn == ctx->mover_idx) ? mover_lead + eg_val : mover_lead - eg_val;
+  const int32_t leaf_value =
+      (turn == ctx->mover_idx) ? mover_lead + eg_val : mover_lead - eg_val;
+  // Maps: the solved line's first two moves (the opponent's reply, the mover's
+  // answer). The leaf game is a scratch copy rebuilt for every ordering, so
+  // the first move is played on it to read the second.
+  if (atomic_load_explicit(&peg_maps_on, memory_order_relaxed) &&
+      turn != ctx->mover_idx) {
+    const PVLine *pv =
+        endgame_results_get_pvline(ctx->worker->eg_results, ENDGAME_RESULT_BEST);
+    ctx->note_known[0] = ctx->note_known[1] = true;
+    for (int kind = 0; pv != NULL && kind < 2 && kind < pv->num_moves; kind++) {
+      small_move_to_move(&ctx->note_move[kind], &pv->moves[kind],
+                         game_get_board(game));
+      ctx->note_have[kind] = true;
+      if (kind == 0) {
+        play_move(&ctx->note_move[0], game, NULL);
+        if (game_get_game_end_reason(game) != GAME_END_REASON_NONE) {
+          break;
+        }
+      }
+    }
+  }
+  return leaf_value;
 }
 
 // Append the human-readable letters of tiles[0..n) to out (for per-scenario
@@ -2902,6 +3147,7 @@ static void peg_eval_split(PegEvalCtx *ctx, const MachineLetter *mover_drawn,
     job.thread_control = ctx->thread_control;
     job.workers = ctx->workers;
     job.cand_idx = ctx->cand_idx;
+    job.cand = ctx->cand;
     job.progress = ctx->progress;
     job.cutoff = ctx->cutoff;
     peg_scenario_joblist_push(ctx->out_jobs, &job);
@@ -2986,6 +3232,7 @@ static void peg_eval_split(PegEvalCtx *ctx, const MachineLetter *mover_drawn,
       break;
     }
     peg_cutoff_add(ctx->cutoff, per_ordering_up_front, value);
+    peg_maps_add(ctx, (double)per_ordering_up_front); // dashboard maps only
     if (ctx->progress != NULL && ctx->progress->on_scenario_done != NULL) {
       ctx->progress->on_scenario_done(ctx->progress->stage_idx, ctx->cand_idx,
                                       ctx->n_scenarios + n_orderings, value,
@@ -3052,6 +3299,252 @@ static void peg_eval_split(PegEvalCtx *ctx, const MachineLetter *mover_drawn,
 // Recursively choose, per machine letter, how many tiles go to the mover's
 // draw (m) and to the bag remainder (b), with m+b <= unseen[ml], mover total ==
 // k_drawn and bag-remainder total == n_bag_remaining. Opp gets the complement.
+// 2026-12-18 MAGPIE_PEG_OPP_KEPT=<file> (user: "before starting a new match,
+// add inference into peg"): the opponent's inferred kept leaves, in heatpick's
+// list format ("kept K", then "LEAVE weight" lines), reweight the ROOT splits.
+// A split leaves the opponent the rack R; given R the rest is dealt uniformly
+// to the mover's draw and the bag, so the split's uniform deal count is
+// multiplied by P_infer(R) / P_uniform(R), with U = the tiles unseen to the
+// mover:
+//   P_infer(R)   = sum_K p(K) prod_l C(U_l-K_l, R_l-K_l) / C(|U|-|K|, |R|-|K|)
+//   P_uniform(R) = prod_l C(U_l, R_l) / C(|U|, |R|)
+// Weights stay integers: scaled by `scale` (a power of two keeping every
+// labeled total below 2^58) and rounded (a rack with P_infer > 0 keeps at least
+// 1). The totals and the cutoff sum the same scaled weights, and the stride is
+// scaled with them. Nested searches keep their own uniform deals (another
+// player's view). No file: uniform, as before. As heatpick's list, the tiles
+// an exchanging opponent threw back are not excluded from its draw.
+typedef struct PegInferEntry {
+  uint8_t tally[MAX_ALPHABET_SIZE];
+  double value; // P_infer(R) while building, then P_infer(R) / P_uniform(R)
+  bool used;
+} PegInferEntry;
+
+typedef struct PegInfer {
+  PegInferEntry *table;
+  uint64_t mask;
+  int ld_size;
+  int64_t scale;
+  int n_leaves;
+  int kept;
+  int opp_size;
+  int n_racks;
+  double mass; // sum of P_infer over the racks (1 up to rounding)
+} PegInfer;
+
+// Set by peg_solve for its run (read-only meanwhile); NULL = uniform.
+static PegInfer *peg_infer = NULL;
+
+static double peg_dbinom(int n, int k) {
+  if (k < 0 || k > n) {
+    return 0.0;
+  }
+  double r = 1.0;
+  for (int i = 1; i <= k; i++) {
+    r = r * (double)(n - k + i) / (double)i;
+  }
+  return r;
+}
+
+static PegInferEntry *peg_infer_slot(const PegInfer *inf,
+                                     const uint8_t *tally) {
+  uint64_t h = FNV_64_OFFSET_BASIS;
+  for (int ml = 0; ml < inf->ld_size; ml++) {
+    h = fnv64a_step(h, tally[ml]);
+  }
+  uint64_t i = h & inf->mask;
+  while (inf->table[i].used &&
+         memcmp(inf->table[i].tally, tally, (size_t)inf->ld_size) != 0) {
+    i = (i + 1) & inf->mask;
+  }
+  return &inf->table[i];
+}
+
+// Adds w * P(drawing D from pool) to rack + D for every draw D of `left` tiles.
+static void peg_infer_add_draws(PegInfer *inf, const uint8_t *pool, int ml,
+                                int left, int pool_left, uint8_t *rack,
+                                double w) {
+  if (ml == inf->ld_size) {
+    if (left == 0) {
+      PegInferEntry *e = peg_infer_slot(inf, rack);
+      if (!e->used) {
+        memcpy(e->tally, rack, MAX_ALPHABET_SIZE);
+        e->used = true;
+        e->value = 0.0;
+        inf->n_racks++;
+      }
+      e->value += w;
+    }
+    return;
+  }
+  const int rest = pool_left - pool[ml];
+  const int max_d = left < pool[ml] ? left : pool[ml];
+  for (int d = 0; d <= max_d; d++) {
+    if (left - d > rest) {
+      continue;
+    }
+    rack[ml] = (uint8_t)(rack[ml] + d);
+    peg_infer_add_draws(inf, pool, ml + 1, left - d, rest, rack,
+                        w * peg_dbinom(pool[ml], d));
+    rack[ml] = (uint8_t)(rack[ml] - d);
+  }
+}
+
+static void peg_infer_destroy(PegInfer *inf) {
+  if (inf != NULL) {
+    free(inf->table);
+    free(inf);
+  }
+}
+
+// Loads `path` for a root whose mover sees `unseen` (ld_size letters) and
+// whose opponent holds opp_size tiles; weight totals are at most max_total
+// before scaling. NULL with *err unset when the file is absent; NULL with *err
+// set (message in err_msg) when it is present but unusable.
+static PegInfer *peg_infer_load(const char *path, const LetterDistribution *ld,
+                                const uint8_t *unseen, int opp_size,
+                                double max_total, bool *err, char *err_msg,
+                                size_t err_len) {
+  *err = false;
+  FILE *f = fopen(path, "r");
+  if (f == NULL) {
+    return NULL;
+  }
+  const int ld_size = ld_get_size(ld);
+  int u_total = 0;
+  for (int ml = 0; ml < ld_size; ml++) {
+    u_total += unseen[ml];
+  }
+  int kept = -1;
+  if (fscanf(f, " kept %d", &kept) != 1 || kept < 0 || kept > opp_size) {
+    fclose(f);
+    *err = true;
+    snprintf(err_msg, err_len,
+             "peg: opponent kept list %s: bad header or kept %d > rack %d",
+             path, kept, opp_size);
+    return NULL;
+  }
+  int cap = 64;
+  int n = 0;
+  uint8_t *tallies = calloc_or_die((size_t)cap, MAX_ALPHABET_SIZE);
+  double *weights = malloc_or_die(sizeof(double) * (size_t)cap);
+  int n_read = 0;
+  char leave[64];
+  double w = 0.0;
+  while (fscanf(f, " %63s %lf", leave, &w) == 2) {
+    n_read++;
+    MachineLetter mls[RACK_SIZE + 1];
+    const int len =
+        ld_str_to_mls(ld, leave, false, mls, sizeof(mls) / sizeof(mls[0]));
+    if (kept == 0 && strcmp(leave, "-") == 0) {
+      // an empty leave may be written as "-"
+    } else if (len != kept) {
+      continue;
+    }
+    uint8_t t[MAX_ALPHABET_SIZE] = {0};
+    bool fits = w > 0.0;
+    for (int i = 0; i < kept && fits; i++) {
+      t[mls[i]]++;
+      fits = t[mls[i]] <= unseen[mls[i]];
+    }
+    if (!fits) {
+      continue; // impossible here (or zero weight): carries no mass
+    }
+    if (n == cap) {
+      cap *= 2;
+      tallies = realloc_or_die(tallies, (size_t)cap * MAX_ALPHABET_SIZE);
+      weights = realloc_or_die(weights, sizeof(double) * (size_t)cap);
+    }
+    memcpy(tallies + (size_t)n * MAX_ALPHABET_SIZE, t, MAX_ALPHABET_SIZE);
+    weights[n++] = w;
+  }
+  fclose(f);
+  double w_sum = 0.0;
+  for (int i = 0; i < n; i++) {
+    w_sum += weights[i];
+  }
+  if (n == 0 || !(w_sum > 0.0)) {
+    free(tallies);
+    free(weights);
+    *err = true;
+    snprintf(err_msg, err_len,
+             "peg: opponent kept list %s: none of its %d leaves of size %d "
+             "fits the unseen tiles",
+             path, n_read, kept);
+    return NULL;
+  }
+  PegInfer *inf = calloc_or_die(1, sizeof(PegInfer));
+  inf->ld_size = ld_size;
+  inf->kept = kept;
+  inf->opp_size = opp_size;
+  inf->n_leaves = n;
+  // Every rack R the table can hold is a distinct opp_size-multiset of U.
+  const double max_racks = peg_dbinom(u_total, opp_size);
+  uint64_t slots = 16;
+  while ((double)slots < 2.0 * max_racks + 16.0) {
+    slots <<= 1;
+  }
+  inf->table = calloc_or_die((size_t)slots, sizeof(PegInferEntry));
+  inf->mask = slots - 1;
+  for (int i = 0; i < n; i++) {
+    const uint8_t *k = tallies + (size_t)i * MAX_ALPHABET_SIZE;
+    uint8_t pool[MAX_ALPHABET_SIZE] = {0};
+    for (int ml = 0; ml < ld_size; ml++) {
+      pool[ml] = (uint8_t)(unseen[ml] - k[ml]);
+    }
+    const int draws = opp_size - kept;
+    const double denom = peg_dbinom(u_total - kept, draws);
+    uint8_t rack[MAX_ALPHABET_SIZE];
+    memcpy(rack, k, MAX_ALPHABET_SIZE);
+    peg_infer_add_draws(inf, pool, 0, draws, u_total - kept, rack,
+                        weights[i] / w_sum / denom);
+  }
+  free(tallies);
+  free(weights);
+  const double all = peg_dbinom(u_total, opp_size);
+  for (uint64_t i = 0; i <= inf->mask; i++) {
+    PegInferEntry *e = &inf->table[i];
+    if (!e->used) {
+      continue;
+    }
+    inf->mass += e->value;
+    double p_unif = 1.0 / all;
+    for (int ml = 0; ml < ld_size; ml++) {
+      p_unif *= peg_dbinom(unseen[ml], e->tally[ml]);
+    }
+    e->value /= p_unif;
+  }
+  // The largest power of two (<= 2^20) keeping scale * max_total below 2^58.
+  inf->scale = 1;
+  while (inf->scale < (1 << 20) &&
+         (double)inf->scale * 2.0 * max_total < 288230376151711744.0) {
+    inf->scale *= 2;
+  }
+  return inf;
+}
+
+// The scaled, inference-weighted deal count of a root split (0 = impossible).
+static int64_t peg_infer_weight(const PegInfer *inf, const uint8_t *unseen,
+                                const MachineLetter *mover_drawn, int n_mover,
+                                const MachineLetter *bag_remaining,
+                                int n_bag_rem, int64_t weight) {
+  uint8_t opp[MAX_ALPHABET_SIZE] = {0};
+  memcpy(opp, unseen, (size_t)inf->ld_size);
+  for (int i = 0; i < n_mover; i++) {
+    opp[mover_drawn[i]]--;
+  }
+  for (int i = 0; i < n_bag_rem; i++) {
+    opp[bag_remaining[i]]--;
+  }
+  const PegInferEntry *e = peg_infer_slot(inf, opp);
+  if (!e->used || !(e->value > 0.0)) {
+    return 0;
+  }
+  const int64_t w =
+      llround((double)weight * (double)inf->scale * e->value);
+  return w > 0 ? w : 1;
+}
+
 static void peg_enum_splits(PegEvalCtx *ctx, int ml, int mover_left,
                             int bag_rem_left, int64_t weight,
                             MachineLetter *mover_drawn, int n_mover,
@@ -3066,13 +3559,22 @@ static void peg_enum_splits(PegEvalCtx *ctx, int ml, int mover_left,
       for (int factor = 2; factor <= ctx->k_drawn; factor++) {
         full_weight *= factor;
       }
+      if (peg_infer != NULL) {
+        full_weight =
+            peg_infer_weight(peg_infer, ctx->unseen, mover_drawn, n_mover,
+                             bag_remaining, n_bag_rem, full_weight);
+        if (full_weight == 0) {
+          return; // the inference rules this opponent rack out
+        }
+      }
       // Weight-stratified sampling: this split covers the weight band
       // [seen, seen + full_weight); keep it only if a stride boundary falls
       // inside, and reweight by (boundaries x stride) so the expected aggregate
       // weight is preserved. Applied once per enumeration (collect or stage 0);
       // the scenario worker re-evaluates the already-sampled weight directly.
       if (ctx->scenario_stride > 1) {
-        const int64_t stride = ctx->scenario_stride;
+        const int64_t stride =
+            ctx->scenario_stride * (peg_infer != NULL ? peg_infer->scale : 1);
         const int64_t old_seen = ctx->sampled_weight_seen;
         ctx->sampled_weight_seen += full_weight;
         const int64_t samples =
@@ -3508,6 +4010,21 @@ static void peg_checkpoint_prepare(const PegArgs *args) {
       string_builder_add_string(key, ",");
     }
   }
+  // MAGPIE_PEG_OPP_KEPT (PegInfer) changes every root weight: a resume reuses
+  // stored results only under the same list.
+  string_builder_add_string(key, "|infer:");
+  const char *kept_path = getenv("MAGPIE_PEG_OPP_KEPT");
+  FILE *kept_file =
+      kept_path != NULL && kept_path[0] != '\0' ? fopen(kept_path, "r") : NULL;
+  if (kept_file != NULL) {
+    char buf[4096];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof(buf) - 1, kept_file)) > 0) {
+      buf[got] = '\0';
+      string_builder_add_string(key, buf);
+    }
+    fclose(kept_file);
+  }
   char *text = string_builder_dump_and_destroy(key, NULL);
   if (!args->resume || !checkpoint->key ||
       !strings_equal(checkpoint->key, text)) {
@@ -3754,6 +4271,7 @@ static void peg_scenario_worker_fn(void *arg, int worker_idx) {
   // Progress: cand_idx carries this cand's rank for on_scenario_done.
   ctx.progress = job->progress;
   ctx.cand_idx = job->cand_idx;
+  ctx.cand = job->cand;
   ctx.cutoff = job->cutoff;
   // Per-ordering capture into the job's own sink (single-threaded per job).
   if (job->do_capture) {
@@ -3931,6 +4449,7 @@ static void peg_scenario_eval_prepare(PegScenarioEval *eval) {
     ctx.workers = eval->workers;
     ctx.out_jobs = list;
     ctx.cand_idx = i;
+    ctx.cand = eval->cands[i]; // 2026-12-17: copied into the jobs (peg_maps_add)
     ctx.progress = eval->progress;
     ctx.cutoff = eval->cutoff;
     const int tiles_played = move_get_tiles_played(eval->cands[i]);
@@ -4696,6 +5215,54 @@ void peg_solve(const PegArgs *args, PegResult *out, ErrorStack *error_stack) {
           string_duplicate("PEG memory budget is too small for one table"));
       peg_poll_finish(args->poll, false);
       return;
+    }
+  }
+
+  // MAGPIE_PEG_OPP_KEPT (see PegInfer): the inferred opponent racks weight the
+  // root splits for this run. Present but unusable = an error, never uniform.
+  {
+    const char *kept_path = getenv("MAGPIE_PEG_OPP_KEPT");
+    if (kept_path != NULL && kept_path[0] != '\0') {
+      int u_total = 0;
+      for (int ml = 0; ml < ld_size; ml++) {
+        u_total += unseen[ml];
+      }
+      const int opp_size = u_total - bag_size;
+      // The labeled total weight_sum = perm(unseen, bag_size).
+      double max_total = 1.0;
+      for (int i = 0; i < bag_size; i++) {
+        max_total *= (double)(u_total - i);
+      }
+      bool err = false;
+      char err_msg[512];
+      PegInfer *inf =
+          peg_infer_load(kept_path, ld, unseen, opp_size, max_total, &err,
+                         err_msg, sizeof(err_msg));
+      if (inf != NULL && (any_known_opp || args->eval_bag_order_len > 0)) {
+        peg_infer_destroy(inf);
+        inf = NULL;
+        err = true;
+        snprintf(err_msg, sizeof(err_msg),
+                 "peg: opponent kept list %s cannot be combined with known "
+                 "opponent tiles or a pinned bag order",
+                 kept_path);
+      }
+      if (err) {
+        printf("%s\n", err_msg);
+        fflush(stdout);
+        error_stack_push(error_stack, ERROR_STATUS_PEG_INVALID_BAG_ORDER,
+                         string_duplicate(err_msg));
+        peg_poll_finish(args->poll, false);
+        return;
+      }
+      if (inf != NULL) {
+        printf("peg: opponent kept list %s: %d leaves of size %d, %d "
+               "possible racks of %d, mass %.6f, weight scale %lld\n",
+               kept_path, inf->n_leaves, inf->kept, inf->n_racks, opp_size,
+               inf->mass, (long long)inf->scale);
+        fflush(stdout);
+      }
+      peg_infer = inf;
     }
   }
 
@@ -5492,6 +6059,8 @@ void peg_solve(const PegArgs *args, PegResult *out, ErrorStack *error_stack) {
   // freeing the KWG itself.
   game_destroy(prepared_base);
   kwg_destroy(pruned_kwg);
+  peg_infer_destroy(peg_infer);
+  peg_infer = NULL;
   ctimer_stop(&out->timer);
 }
 

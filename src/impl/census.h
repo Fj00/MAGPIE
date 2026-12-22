@@ -236,6 +236,20 @@ void census_record_blank_variants_shared(const CensusLattice *lattice,
                                          const uint8_t *unseen_tally,
                                          int num_blanks);
 
+// The same blank spellings census_record_blank_variants walks, each passed to
+// visit with the rank of its placed multiset and its score, instead of being
+// written to a play-scores table. A multiset can come more than once (from
+// blanks on different copies of one letter only the cheapest is given, so at
+// most once per play). Sorts `placed`.
+typedef void (*census_blank_variant_func_t)(uint32_t rank, Equity score,
+                                            void *context);
+void census_for_each_blank_variant(const CensusLattice *lattice,
+                                   Equity real_score, CensusPlacedTile *placed,
+                                   int number_of_placed,
+                                   const uint8_t *unseen_tally, int num_blanks,
+                                   census_blank_variant_func_t visit,
+                                   void *context);
+
 // Runs phase on each of number_of_workers workers, worker_size bytes apart
 // from workers, each on a thread of its own, the first in the calling
 // thread, and returns once every one has.

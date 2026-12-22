@@ -57,6 +57,17 @@ typedef struct BAIOptions {
   // draws (see BAI_SCHEDULE_ROUND_SIZE), so samples that average many draws
   // still get an adaptive schedule at small budgets.
   uint64_t draws_per_sample;
+  // 2026-12-18 (heatpick epsilon-good race): when set, the top-two rule takes its challenger
+  // from challenger_func(challenger_ctx, astar) instead of the Z + log(N) argmin, and splits
+  // each round half leader / half challenger (EB-TC-eps uses a fixed 1/2; LUCB samples both).
+  // A return < 0 or == astar falls back to the built-in rule. NULL = unchanged.
+  int (*challenger_func)(void *ctx, int astar_index);
+  void *challenger_ctx;
+  // 2026-12-19 (live36, kllucb starvation in zb_match1 games 15-16): when set (with
+  // challenger_func), the round's leader half goes to leader_func(challenger_ctx, astar) instead
+  // of astar (the highest COMMITTED mean), so the caller's leader and challenger -- the pair its
+  // stop bound is about -- are the two arms sampled. A return < 0 keeps astar. NULL = unchanged.
+  int (*leader_func)(void *ctx, int astar_index);
 } BAIOptions;
 
 #endif

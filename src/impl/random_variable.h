@@ -32,7 +32,14 @@ typedef enum {
   RANDOM_VARIABLES_NORMAL,
   RANDOM_VARIABLES_NORMAL_PREDETERMINED,
   RANDOM_VARIABLES_SIMMED_PLAYS,
+  // Samples come from a caller's function (heatpick's race lines): arm k's
+  // n-th sample is callback(ctx, k, n, thread_index), and n -- the sample's
+  // seed -- is the same ordinal for every arm (common random numbers).
+  RANDOM_VARIABLES_CALLBACK,
 } random_variables_t;
+
+typedef double (*rvs_callback_t)(void *ctx, uint64_t arm, uint64_t ordinal,
+                                 int thread_index);
 
 typedef struct RandomVariablesArgs {
   random_variables_t type;
@@ -43,6 +50,9 @@ typedef struct RandomVariablesArgs {
   const double *means_and_vars;
   const SimArgs *sim_args;
   SimResults *sim_results;
+  // RANDOM_VARIABLES_CALLBACK
+  rvs_callback_t callback;
+  void *callback_ctx;
 } RandomVariablesArgs;
 
 RandomVariables *rvs_create(const RandomVariablesArgs *rvs_args);

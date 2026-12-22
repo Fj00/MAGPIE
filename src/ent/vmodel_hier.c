@@ -499,14 +499,23 @@ static void block_split_shared(const VModelHier *m, const int unseen[VMH_NT], do
 }
 
 // move-dependent part: to-you (draws x u / U) and not-to-you (u - that) per tile
-static void block_split_draw(const VModelHier *m, const int unseen[VMH_NT], int leave_len,
-                             int kind, double *vec) {
+// 2026-12-17 (user: the bag expectation should use what the bot knows of the opponent's rack,
+// "it can't be incorrect so it should be implemented"): pool != NULL = the expected bag per
+// tile (the unseen tiles less the opponent's inferred rack); the to-you share is then
+// draws x pool_t / sum(pool) instead of draws x u_t / U. NULL = the trained formula.
+static void block_split_draw(const VModelHier *m, const int unseen[VMH_NT],
+                             const double *pool, int leave_len, int kind, double *vec) {
   int U;
   const int d = split_draws(unseen, leave_len, kind, &U);
+  double W = 0.0;
+  if (pool) {
+    for (int t = 0; t < VMH_NT; t++) W += pool[t];
+  }
   for (int t = 0; t < VMH_NT; t++) {
     const int u = unseen[t];
     if (!u) continue;
-    const double e = d ? (double)d * u / U : 0.0;
+    const double e = !d ? 0.0 : pool ? (W > 0.0 ? (double)d * pool[t] / W : 0.0)
+                                     : (double)d * u / U;
     if (e != 0.0) axpy(m, m->bexp_row[t], e, vec);
     if ((double)u - e != 0.0) axpy(m, m->brest_row[t], (double)u - e, vec);
   }
@@ -533,18 +542,25 @@ static void nrv_tab_init(void) {
   }
   nrv_tab_ready = true;
 }
+// pool: as block_split_draw (2026-12-17, user "add it in"): the expected vowels drawn come from
+// the expected bag, draws x pool vowels / sum(pool); NULL = the trained draws x uv / U
 static void block_nrv(const VModelHier *m, const uint8_t leave[VMH_NT], int leave_len,
-                      int kind, const int unseen[VMH_NT], double *vec) {
+                      int kind, const int unseen[VMH_NT], const double *pool, double *vec) {
   static const int vow[5] = {1, 5, 9, 15, 21};   // A E I O U
   int U;
   const int d = split_draws(unseen, leave_len, kind, &U);
   double v = 0.0;
   int uv = 0;
+  double pv = 0.0, W = 0.0;
   for (int i = 0; i < 5; i++) {
     v += leave[vow[i]];
     uv += unseen[vow[i]];
+    if (pool) pv += pool[vow[i]];
   }
-  if (d) v += (double)d * uv / U;
+  if (pool) {
+    for (int t = 0; t < VMH_NT; t++) W += pool[t];
+  }
+  if (d) v += pool ? (W > 0.0 ? (double)d * pv / W : 0.0) : (double)d * uv / U;
   if (v < 0.0) v = 0.0;
   if (v > 7.0) v = 7.0;
   const int g = (int)rint(v * 1000.0);   // half-to-even, like Python's round()
@@ -602,13 +618,13 @@ double vmodel_hier_predict(const VModelHier *m, const uint8_t rack[VMH_NT],
   // pass_shared_unseen: the pass takes the plays' unseen block (hier_model.row_features)
   if (m->unseen_mode == 2) {                 // split: shared flags + per-move draw part
     block_split_shared(m, unseen, vec);
-    block_split_draw(m, unseen, len, kind, vec);
+    block_split_draw(m, unseen, NULL, len, kind, vec);
   } else if (m->pass_shared_unseen || !(kind == 0 && len == 7)) {
     block_unseen(m, unseen, vec);
   } else {
     block_pass(m, unseen, vec);
   }
-  if (m->next_rack_vowels) block_nrv(m, leave, len, kind, unseen, vec);
+  if (m->next_rack_vowels) block_nrv(m, leave, len, kind, unseen, NULL, vec);
   if (kind == 1) block_exch(m, rack, leave, vec);
   return finish(m, vec, len, kind, vmodel_hier_leave_type(m, leave, kind),
                 leave[0] > 0 ? 1 : 0, diff);
@@ -634,6 +650,10 @@ struct VmhTurnCache {
   double unseen_vec[VMH_J_MAX];  // draw block, plays / exchanges
   double pass_vec[VMH_J_MAX];    // pass block
   VmhSlot *slots;
+  // 2026-12-17: the expected bag for the to-you draw share (vmh_turn_set_draw_pool);
+  // off after every vmh_turn_begin
+  double draw_pool[VMH_NT];
+  bool have_draw_pool;
 };
 
 VmhTurnCache *vmh_turn_cache_create(void) {
@@ -668,6 +688,12 @@ void vmh_turn_begin(VmhTurnCache *c, const VModelHier *m, const uint8_t *rack_id
     block_pass(m, c->unseen, c->pass_vec);
   }
   for (int s = 0; s < VMH_SLOTS; s++) c->slots[s].key = 0;
+  c->have_draw_pool = false;
+}
+
+void vmh_turn_set_draw_pool(VmhTurnCache *c, const double pool[VMH_NT]) {
+  c->have_draw_pool = pool != NULL;
+  if (pool) memcpy(c->draw_pool, pool, sizeof(c->draw_pool));
 }
 
 static uint64_t leave_key(const uint8_t *idx, int len) {
@@ -716,11 +742,12 @@ double vmh_turn_predict(VmhTurnCache *c, const uint8_t *leave_idx, int leave_len
                           ? c->pass_vec : c->unseen_vec;
   for (int j = 0; j < m->J; j++) vec[j] = s->leave_vec[j] + blk[j];
   if (m->unseen_mode == 2 || m->next_rack_vowels) {    // per-move unseen terms
-    if (m->unseen_mode == 2) block_split_draw(m, c->unseen, leave_len, kind, vec);
+    const double *pool = c->have_draw_pool ? c->draw_pool : NULL;
+    if (m->unseen_mode == 2) block_split_draw(m, c->unseen, pool, leave_len, kind, vec);
     if (m->next_rack_vowels) {
       uint8_t leave[VMH_NT] = {0};
       for (int i = 0; i < leave_len; i++) leave[leave_idx[i]]++;
-      block_nrv(m, leave, leave_len, kind, c->unseen, vec);
+      block_nrv(m, leave, leave_len, kind, c->unseen, pool, vec);
     }
   }
   if (kind == 1) {

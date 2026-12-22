@@ -390,6 +390,9 @@ typedef struct BlankVariantContext {
   // If set, the ranks of the play scores this build raises from
   // CENSUS_UNPLAYABLE, so that a sparse build resets only what it wrote.
   CensusTouched *touched;
+  // If set, each variant goes to visit instead of play_scores.
+  census_blank_variant_func_t visit;
+  void *visit_context;
 } BlankVariantContext;
 
 // Chooses the blanks of runs run_idx and before; the runs after are chosen.
@@ -408,7 +411,9 @@ static void record_blank_variants_recursive(BlankVariantContext *context,
         lattice_rank_term(context->lattice, BLANK_MACHINE_LETTER, size,
                           blanks_total);
     const Equity value = context->real_score - drop_total;
-    if (context->shared) {
+    if (context->visit != NULL) {
+      context->visit(rank, value, context->visit_context);
+    } else if (context->shared) {
       catomic_max_int32(&context->play_scores[rank], value);
     } else if (value > context->play_scores[rank]) {
       CensusTouched *touched = context->touched;
@@ -477,7 +482,9 @@ static void record_blank_variants(const CensusLattice *lattice,
                                   CensusTouched *touched, Equity real_score,
                                   CensusPlacedTile *placed,
                                   int number_of_placed,
-                                  const uint8_t *unseen_tally, int num_blanks) {
+                                  const uint8_t *unseen_tally, int num_blanks,
+                                  census_blank_variant_func_t visit,
+                                  void *visit_context) {
   const int rack_size = lattice->rack_size;
   if (number_of_placed == 0 || number_of_placed > rack_size) {
     return;
@@ -516,7 +523,9 @@ static void record_blank_variants(const CensusLattice *lattice,
                                  .number_of_placed = number_of_placed,
                                  .runs = runs,
                                  .number_of_runs = number_of_runs,
-                                 .touched = touched};
+                                 .touched = touched,
+                                 .visit = visit,
+                                 .visit_context = visit_context};
   record_blank_variants_recursive(&context, number_of_runs - 1,
                                   num_blanks - total_forced, 0, 0, 0, 0);
 }
@@ -527,7 +536,8 @@ void census_record_blank_variants(const CensusLattice *lattice,
                                   int number_of_placed,
                                   const uint8_t *unseen_tally, int num_blanks) {
   record_blank_variants(lattice, play_scores, false, NULL, real_score, placed,
-                        number_of_placed, unseen_tally, num_blanks);
+                        number_of_placed, unseen_tally, num_blanks, NULL,
+                        NULL);
 }
 
 void census_record_blank_variants_touched(
@@ -535,7 +545,19 @@ void census_record_blank_variants_touched(
     Equity real_score, CensusPlacedTile *placed, int number_of_placed,
     const uint8_t *unseen_tally, int num_blanks) {
   record_blank_variants(lattice, play_scores, false, touched, real_score,
-                        placed, number_of_placed, unseen_tally, num_blanks);
+                        placed, number_of_placed, unseen_tally, num_blanks,
+                        NULL, NULL);
+}
+
+void census_for_each_blank_variant(const CensusLattice *lattice,
+                                   Equity real_score, CensusPlacedTile *placed,
+                                   int number_of_placed,
+                                   const uint8_t *unseen_tally, int num_blanks,
+                                   census_blank_variant_func_t visit,
+                                   void *context) {
+  record_blank_variants(lattice, NULL, false, NULL, real_score, placed,
+                        number_of_placed, unseen_tally, num_blanks, visit,
+                        context);
 }
 
 void census_record_blank_variants_shared(const CensusLattice *lattice,
@@ -545,7 +567,7 @@ void census_record_blank_variants_shared(const CensusLattice *lattice,
                                          const uint8_t *unseen_tally,
                                          int num_blanks) {
   record_blank_variants(lattice, play_scores, true, NULL, real_score, placed,
-                        number_of_placed, unseen_tally, num_blanks);
+                        number_of_placed, unseen_tally, num_blanks, NULL, NULL);
 }
 
 // Apportion

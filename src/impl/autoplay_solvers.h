@@ -10,6 +10,7 @@
 #include "../util/io_util.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 // Endgame and pre-endgame (PEG) solving for a player in an autoplay game. One
 // context per autoplay worker thread, reused across that worker's turns and
@@ -48,6 +49,18 @@ bool autoplay_solver_applies(const AutoplaySolverSettings *settings,
 // Pushes an error, and returns NULL, if a solve that was not stopped, and had
 // budget left, produced no move: with no time limit that is a bug, and the run
 // should fail rather than fall back.
+// PEG time study (MAGPIE_PEG_STUDY): solves the position for the player on
+// turn with a `seconds` budget on `num_threads` threads, writes every
+// candidate's stage, completion time, win% and spread to `out`, then re-solves
+// the reference best and each stage's top (all protected, `followup_seconds`)
+// so each has a value at the deepest fidelity. Sets *best_out to the
+// reference's best move. False on failure.
+bool autoplay_solver_peg_study(Game *game, TranspositionTable *shared_tt,
+                               int num_threads, double seconds,
+                               double followup_seconds, int position_id,
+                               FILE *out, Move *best_out,
+                               ErrorStack *error_stack);
+
 const Move *autoplay_solver_solve(AutoplaySolverCtx *ctx,
                                   const AutoplaySolverSettings *settings,
                                   Game *game, TranspositionTable *shared_tt,

@@ -94,6 +94,7 @@
 #include "string_util_test.h"
 #include "table_bench_test.h"
 #include "threats_test.h"
+#include "heat_census_test.h"
 #include "transposition_table_test.h"
 #include "validated_move_test.h"
 #include "vmodel_picks_test.h"
@@ -153,6 +154,7 @@ static TestEntry test_table[] = {
     {"shadow", test_shadow},
     {"movegen", test_move_gen},
     {"threats", test_threats},
+    {"heatcensus", test_heat_census},
     {"bestsmall", test_best_small},
     {"eq", test_equity},
     {"eqadj", test_equity_adjustments},

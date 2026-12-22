@@ -123,6 +123,10 @@ void vmh_turn_cache_destroy(VmhTurnCache *c);
 void vmh_turn_begin(VmhTurnCache *c, const VModelHier *m, const uint8_t *rack_idx,
                     int rack_len, const int unseen[VMH_NT], VmhStaticFn static_fn,
                     void *static_ctx);
+// 2026-12-17: after vmh_turn_begin, the expected bag per tile (unseen less the opponent's
+// inferred rack) for the to-you draw share of bexp_/brest_ and next-rack vowels; NULL (and
+// every vmh_turn_begin) = the trained formula draws x unseen_t / U.
+void vmh_turn_set_draw_pool(VmhTurnCache *c, const double pool[VMH_NT]);
 // leave_idx: sorted tile indices of the kept tiles; diff as vmodel_hier_predict
 // (the caller converts a pass to sixpass_diff when m->pass_sixpass).
 double vmh_turn_predict(VmhTurnCache *c, const uint8_t *leave_idx, int leave_len,

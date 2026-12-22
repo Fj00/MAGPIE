@@ -2086,6 +2086,24 @@ char *peg_snapshot_get_json(const PegPollSnapshot *snapshot, const Game *game) {
   } else {
     string_builder_add_string(sb, "null");
   }
+  // 2026-12-14 (live dashboard, MAGPIE_SOLVE_PROGRESS): how far the solve is
+  // inside candidates -- the draws of the one being solved alone, and the
+  // candidates solved at once (one per thread) with their draws done/total.
+  string_builder_add_formatted_string(
+      sb,
+      ",\"draws\":{\"queued\":%d,\"running\":%d,\"done\":%d,\"stopped\":%d},"
+      "\"running\":[",
+      snapshot->draws_queued, snapshot->draws_running, snapshot->draws_done,
+      snapshot->draws_stopped);
+  for (int row_idx = 0; row_idx < snapshot->n_cand_rows; row_idx++) {
+    const PegCandStatus *cand = &snapshot->cand_rows[row_idx];
+    string_builder_add_string(sb, row_idx > 0 ? ",{\"move\":" : "{\"move\":");
+    peg_json_move(sb, &cand->move, game);
+    string_builder_add_formatted_string(sb, ",\"done\":%d,\"total\":%d}",
+                                        cand->draws_done, cand->draws_total);
+  }
+  string_builder_add_formatted_string(sb, "],\"cands_running\":%d",
+                                      snapshot->cands_running);
   string_builder_add_string(sb, ",\"entries\":");
   peg_json_candidates(sb, snapshot->entries, snapshot->n_entries,
                       snapshot->fidelity_plies, game);

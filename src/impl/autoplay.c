@@ -69,6 +69,8 @@
 #include "autoplay_solvers.h"
 #include "cgp.h"
 #include "gameplay.h"
+#include "heat_pick.h"
+#include "leave_counter.h"
 #include "move_gen.h"
 #include "move_gen_base.h"
 #include "pat_gen.h"
@@ -131,6 +133,16 @@ static _Thread_local VmhTurnCache *tl_vmh_tc = NULL;
 //   A certain winning pass-out still wins outright; the standoff guards are unchanged.
 static VModelHier *g_vmh_spread_by_bag[VMH_MAX_BAG];
 static _Thread_local VmhTurnCache *tl_vmh_tc_spr = NULL;
+// 2026-12-15: the heat picker's lines run this picker on bai()'s short-lived
+// threads; their thread-local buffers are freed at thread exit (heat_tl_track).
+static void ap_tl_free_vc(void *p) { vmh_turn_cache_destroy(p); }
+static void ap_tl_free_mem(void *p) { free(p); }
+static void ap_tl_vmh(VmhTurnCache **c) {
+  if (!*c) {
+    *c = vmh_turn_cache_create();
+    heat_tl_track((void **)c, ap_tl_free_vc);
+  }
+}
 static int g_s2_on = 0;
 static float g_s2_delta = 0.001f;
 // paired-test switches (2026-11-03): MAGPIE_PICK_STRATEGY2_PLAYER=0|1 applies strategy 2
@@ -281,12 +293,152 @@ static void s2_load(void) {
           g_s2_delta, nc, cp, nr, rp);
 }
 
+static void plc_load(void);  // opening placement term (near vmodel_pick_top_move)
+
 // static leave value for vmh_turn_begin, from the same table and canonical form
 // the training features used (static.get(canonicalize_leave(leave), 0.0))
 static float vmh_static_cb(const uint8_t *idx, int len, void *ctx) {
   uint8_t canon[16];
   static_leaves_canonicalize(idx, len, canon);
   return static_leaves_lookup((const StaticLeaves *)ctx, canon, len);
+}
+
+// The bag models loaded from MAGPIE_VMODEL_BAGS, for the pool heat picker
+// (heat_pick.c): false when none are loaded.
+static StaticLeaves *g_vmh_static_leaves = NULL;
+static bool g_vmh_bags_loaded = false;
+
+// PEG time study (MAGPIE_PEG_STUDY=<out file>): every turn, by either player,
+// with MAGPIE_PEG_STUDY_BAG tiles in the bag is solved by
+// autoplay_solver_peg_study (MAGPIE_PEG_STUDY_SECONDS, default 600; follow-up
+// MAGPIE_PEG_STUDY_FOLLOW_SECONDS, default 300) on every thread, until
+// MAGPIE_PEG_STUDY_N positions (default 60) are written. Run with
+// MAGPIE_AUTOPLAY_GAMES_AT_ONCE=1 so each solve gets the whole machine.
+static FILE *g_peg_study_out = NULL;
+static int g_peg_study_bag = 0;
+static double g_peg_study_seconds = 600.0;
+static double g_peg_study_follow_seconds = 300.0;
+static int g_peg_study_n = 60;
+static atomic_int g_peg_study_done;
+
+static void peg_study_init(void) {
+  const char *path = getenv("MAGPIE_PEG_STUDY");
+  if (path == NULL || g_peg_study_out != NULL) {
+    return;
+  }
+  const char *bag = getenv("MAGPIE_PEG_STUDY_BAG");
+  const char *secs = getenv("MAGPIE_PEG_STUDY_SECONDS");
+  const char *fsecs = getenv("MAGPIE_PEG_STUDY_FOLLOW_SECONDS");
+  const char *n = getenv("MAGPIE_PEG_STUDY_N");
+  g_peg_study_bag = bag ? atoi(bag) : 0;
+  if (g_peg_study_bag < PEG_MIN_BAG || g_peg_study_bag > PEG_MAX_BAG) {
+    log_fatal("MAGPIE_PEG_STUDY_BAG must be %d..%d", PEG_MIN_BAG, PEG_MAX_BAG);
+  }
+  if (secs) {
+    g_peg_study_seconds = atof(secs);
+  }
+  if (fsecs) {
+    g_peg_study_follow_seconds = atof(fsecs);
+  }
+  if (n) {
+    g_peg_study_n = atoi(n);
+  }
+  g_peg_study_out = fopen(path, "a");
+  if (g_peg_study_out == NULL) {
+    log_fatal("cannot open MAGPIE_PEG_STUDY file %s", path);
+  }
+  atomic_init(&g_peg_study_done, 0);
+  printf("pegstudy: bag %d, %.0f s reference, %.0f s follow-up, %d positions "
+         "-> %s\n",
+         g_peg_study_bag, g_peg_study_seconds, g_peg_study_follow_seconds,
+         g_peg_study_n, path);
+}
+
+bool autoplay_vmh_bag_models(const VModelHier *const **by_bag,
+                             VmhStaticFn *static_fn, void **static_ctx) {
+  if (!g_vmh_use || !g_vmh_bags_loaded) {
+    return false;
+  }
+  *by_bag = (const VModelHier *const *)g_vmh_by_bag;
+  *static_fn = vmh_static_cb;
+  *static_ctx = g_vmh_static_leaves;
+  return true;
+}
+
+// Loads the bag models (win + spread .vmh from MAGPIE_VMODEL_BAGS), the static
+// leaves (MAGPIE_VMODEL_LEAVES_6/7) and strategy 2 (s2_load) without an
+// autoplay run, for the heatpick command (2026-12-11). Same files and env as
+// autoplay_shared_data_create; a no-op once loaded. Not for use in a process
+// that later runs autoplay (that loader would see the bags as duplicates).
+bool autoplay_vmh_load_env(void) {
+  if (g_vmh_bags_loaded) {
+    return true;
+  }
+  const char *bags_dir = getenv("MAGPIE_VMODEL_BAGS");
+  if (!bags_dir || !bags_dir[0]) {
+    return false;
+  }
+  const char *l6 = getenv("MAGPIE_VMODEL_LEAVES_6");
+  const char *l7 = getenv("MAGPIE_VMODEL_LEAVES_7");
+  g_vmh_static_leaves = static_leaves_create(l6, l7);
+  if (!g_vmh_static_leaves) {
+    log_fatal("vmodel: static_leaves_create failed (leaves_6=%s leaves_7=%s)",
+              l6 ? l6 : "(null)", l7 ? l7 : "(null)");
+  }
+  g_vmh_use = 1;
+  DIR *d = opendir(bags_dir);
+  if (!d) log_fatal("vmodel: cannot open MAGPIE_VMODEL_BAGS dir %s", bags_dir);
+  struct dirent *de;
+  int loaded = 0;
+  int loaded_spread = 0;
+  while ((de = readdir(d)) != NULL) {
+    const char *nm = de->d_name;
+    const size_t nl = strlen(nm);
+    if (nl < 5 || strcmp(nm + nl - 4, ".vmh") != 0) continue;
+    char hpath[4096];
+    snprintf(hpath, sizeof(hpath), "%s/%s", bags_dir, nm);
+    VModelHier *hm = vmodel_hier_create(hpath);
+    if (!hm) log_fatal("vmodel: failed to load %s", hpath);
+    if (hm->bag < 0 || hm->bag >= VMH_MAX_BAG)
+      log_fatal("vmodel: %s has bag %d out of range", hpath, hm->bag);
+    VModelHier **slot =
+        hm->target_spread ? &g_vmh_spread_by_bag[hm->bag] : &g_vmh_by_bag[hm->bag];
+    if (*slot) log_fatal("vmodel: duplicate .vmh for bag %d (%s)", hm->bag, hpath);
+    *slot = hm;
+    if (hm->target_spread) loaded_spread++;
+    else loaded++;
+  }
+  closedir(d);
+  fprintf(stderr, "vmodel: heatpick loaded %d win + %d spread .vmh from %s\n",
+          loaded, loaded_spread, bags_dir);
+  // 2026-12-14 (user: "make T1-T6 usable inside heatpick"): the empty-board turn
+  // models (the .vmh entries of MAGPIE_VMODEL_PATHS, as autoplay loads them) and the
+  // placement term (MAGPIE_VMODEL_PLACEMENT), for autoplay_vmh_turn_model /
+  // autoplay_vmh_rules_pick on an empty board. Unset: the empty board has no model.
+  const char *tpaths = getenv("MAGPIE_VMODEL_PATHS");
+  if (tpaths && tpaths[0]) {
+    char *combined = strdup(tpaths);
+    char *saveptr = NULL;
+    for (char *p = strtok_r(combined, ":", &saveptr); p;
+         p = strtok_r(NULL, ":", &saveptr)) {
+      const size_t pl = strlen(p);
+      if (pl < 4 || strcmp(p + pl - 4, ".vmh") != 0) continue;
+      VModelHier *hm = vmodel_hier_create(p);
+      if (!hm) log_fatal("vmodel: failed to load %s", p);
+      if (hm->turn < 1 || hm->turn > 6)
+        log_fatal("vmodel: %s has turn %d (export with --turn 1..6)", p, hm->turn);
+      if (g_vmh_turn[hm->turn])
+        log_fatal("vmodel: duplicate .vmh for turn %d (%s)", hm->turn, p);
+      g_vmh_turn[hm->turn] = hm;
+      fprintf(stderr, "vmodel: heatpick loaded %s for T%d (empty board)\n", p,
+              hm->turn);
+    }
+    free(combined);
+  }
+  plc_load();
+  s2_load();
+  g_vmh_bags_loaded = loaded > 0;
+  return g_vmh_bags_loaded;
 }
 static _Atomic uint64_t g_eb_dfs_movegen_calls = 0;
 static _Atomic uint64_t g_eb_dfs_game_copies = 0;
@@ -791,6 +943,14 @@ typedef struct AutoplaySharedData {
   // The threads each endgame or PEG solve gets; see
   // autoplay_solver_num_threads.
   int solver_num_threads;
+  // MAGPIE_AUTOPLAY_SOLVER_RECLAIM: when solver_total_threads > 0, each solve
+  // takes solver_total_threads / (workers still playing) threads instead of
+  // the fixed solver_num_threads, so the threads of workers that have run out
+  // of games go to the solves still running. The live solves' threads never
+  // sum past solver_total_threads: each took total / active-at-its-start, and
+  // the active count only falls.
+  int solver_total_threads;
+  atomic_int solver_active_workers;
   PATGenSharedData *pat_gen_shared_data;
 } AutoplaySharedData;
 
@@ -1467,6 +1627,8 @@ autoplay_shared_data_create(const AutoplayArgs *args, int num_autoplay_threads,
   shared_data->leavegen_shared_data = NULL;
   shared_data->solver_tt = NULL;
   shared_data->solver_num_threads = 1;
+  shared_data->solver_total_threads = 0;
+  atomic_init(&shared_data->solver_active_workers, 0);
   if (args->type == AUTOPLAY_TYPE_DEFAULT &&
       (autoplay_solver_settings_solves(&args->solver_settings[0]) ||
        autoplay_solver_settings_solves(&args->solver_settings[1]))) {
@@ -1943,6 +2105,8 @@ autoplay_shared_data_create(const AutoplayArgs *args, int num_autoplay_threads,
       }
       fprintf(stderr, "%s\n", banner);
       if (loaded_vmh) {
+        g_vmh_static_leaves = shared_data->vmodel_static_leaves;
+        g_vmh_bags_loaded = true;
         bi = snprintf(banner, sizeof(banner), "vmodel: hierarchical .vmh loaded %d, "
                       "bags (used instead of .vmt):", loaded_vmh);
         for (int b = 0; b < VMODEL_MAX_BAG && bi < (int)sizeof(banner) - 8; b++)
@@ -1955,6 +2119,7 @@ autoplay_shared_data_create(const AutoplayArgs *args, int num_autoplay_threads,
     }
   }
   s2_load();
+  plc_load();
   if (g_s2_on) {
     int missing = 0;
     for (int b = 0; b < VMH_MAX_BAG; b++)
@@ -3037,6 +3202,31 @@ static const Move *game_runner_choose_best_move(AutoplayWorker *autoplay_worker,
     }
     return &game_runner->play_chooser_move;
   }
+  // PEG time study: see peg_study_init.
+  if (g_peg_study_out != NULL &&
+      bag_get_letters(game_get_bag(game_runner->game)) == g_peg_study_bag &&
+      atomic_load(&g_peg_study_done) < g_peg_study_n) {
+    static _Thread_local Move study_move;
+    const int id = atomic_fetch_add(&g_peg_study_done, 1);
+    if (id < g_peg_study_n) {
+      ErrorStack *study_es = error_stack_create();
+      const bool ok = autoplay_solver_peg_study(
+          game_runner->game, autoplay_worker->shared_data->solver_tt,
+          autoplay_worker->args.total_num_threads, g_peg_study_seconds,
+          g_peg_study_follow_seconds, id, g_peg_study_out, &study_move,
+          study_es);
+      if (!error_stack_is_empty(study_es)) {
+        error_stack_print_and_reset(study_es);
+      }
+      error_stack_destroy(study_es);
+      printf("pegstudy: position %d of %d %s\n", id + 1, g_peg_study_n,
+             ok ? "done" : "FAILED");
+      fflush(stdout);
+      if (ok) {
+        return &study_move;
+      }
+    }
+  }
   // The end of the game, for a player that solves it: the endgame once the bag
   // is empty, the pre-endgame while it is small.
   const AutoplaySolverSettings *solver_settings =
@@ -3044,10 +3234,17 @@ static const Move *game_runner_choose_best_move(AutoplayWorker *autoplay_worker,
   if (autoplay_worker->solver_ctx &&
       autoplay_solver_applies(solver_settings, game_runner->game)) {
     ErrorStack *error_stack = autoplay_worker->error_stack;
+    const AutoplaySharedData *sd = autoplay_worker->shared_data;
+    int solve_threads = sd->solver_num_threads;
+    if (sd->solver_total_threads > 0) {
+      // This worker is still playing, so the count is at least 1.
+      solve_threads = autoplay_solver_num_threads(
+          sd->solver_total_threads,
+          atomic_load(&((AutoplaySharedData *)sd)->solver_active_workers));
+    }
     const Move *solved = autoplay_solver_solve(
         autoplay_worker->solver_ctx, solver_settings, game_runner->game,
-        autoplay_worker->shared_data->solver_tt,
-        autoplay_worker->shared_data->solver_num_threads,
+        sd->solver_tt, solve_threads,
         autoplay_solver_seed(game_runner->seed, game_runner->turn_number,
                              player_on_turn_index),
         autoplay_worker->shared_data->thread_control,
@@ -3186,6 +3383,14 @@ static _Atomic uint64_t g_vmodel_eg_null_nomodel  = 0;  // no model for this bag
 static _Atomic uint64_t g_vmodel_eg_nomodel_hist[VM_NOMODEL_HIST];
 static _Atomic uint64_t g_vmodel_eg_null_nomoves  = 0;  // movegen produced none
 static _Atomic uint64_t g_vmodel_eg_null_unscored = 0;  // moves existed, none scoreable
+// FORCED SCORELESS TURN (2026-12-16, user "ok"): the standoff guards (exchange,
+// pass) and the strategy-2 pass filter remove moves so that a play is made
+// instead. With no tile play on the rack (e.g. AEHOOOR on a QI/IO board) they
+// removed EVERY move and the picker returned NULL. Then the picker runs once
+// more with this flag set: no guard or filter, exchanges by the model, and a
+// pass that ends the game valued by the six-pass tally (1 won, 0.5 tied, 0 lost).
+static _Thread_local bool tl_pick_forced_scoreless = false;
+static _Atomic uint64_t g_vmodel_eg_forced = 0;
 static _Atomic uint64_t g_vmodel_eg_mv_total      = 0;  // candidate moves seen
 static _Atomic uint64_t g_vmodel_eg_mv_unscored   = 0;  // of those, returned p<0
 static _Atomic uint64_t g_vmodel_eg_list_full     = 0;  // movegen filled the list -> moves dropped
@@ -3486,8 +3691,11 @@ for (int src = 0; src < 2; src++) {
               egp ? 100.0 * (double)egpb / (double)egp : 0.0,
               (unsigned long long)egpl,
               egp ? 100.0 * (double)egpl / (double)egp : 0.0);
-      fprintf(stderr, "vmodel:   standoff guard barred exchanges in %llu picks\n",
+      fprintf(stderr, "vmodel:   standoff guard barred exchanges in %llu picks; "
+              "forced scoreless turns (guards removed every move) %llu\n",
               (unsigned long long)atomic_load_explicit(&g_exch_guard_blocked,
+                                                       memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit(&g_vmodel_eg_forced,
                                                        memory_order_relaxed));
       if (g_s2_on) {
         const uint64_t sp = atomic_load_explicit(&g_s2_picks, memory_order_relaxed);
@@ -3679,10 +3887,154 @@ for (int src = 0; src < 2; src++) {
 // return the highest-win% move. Strict greater-than scan preserves the
 // movegen-sort tiebreak (equity desc). Returns NULL if vmodel is not
 // active for this turn or if no move is scoreable.
+// Opening placement term (2026-12-11; the Woogles bot's rule, vbot_server.py
+// 2026-11-30): on an empty board a play's win% gains K * corr / 100, where
+// corr = the play's placement value - the typical value for its length and
+// blanks. MAGPIE_VMODEL_PLACEMENT: "move<TAB>value" lines, keyed by the across
+// play at row 8 as magpie writes it ("8D ZoCCO"; a down play "H4 ZoCCO" is
+// looked up as its mirror "8D ZoCCO"); a play not in it gets 0.
+// MAGPIE_VMODEL_PTYPICAL: "len,nb,mean" lines (nb "all" = any number of
+// blanks; len,nb first, then len,all, then 0). K: MAGPIE_VMODEL_PLACEMENT_K
+// (default 1). Off unless MAGPIE_VMODEL_PLACEMENT is set.
+typedef struct {
+  uint32_t off;  // key offset in g_plc_arena, 0 = empty slot
+  float v;
+} PlcSlot;
+static PlcSlot *g_plc_slots = NULL;
+static uint64_t g_plc_mask = 0;
+static char *g_plc_arena = NULL;
+static double g_plc_typ[16][9];   // [len][blanks 0..7, 8 = all]
+static bool g_plc_typ_have[16][9];
+static double g_plc_k = 1.0;
+static bool g_plc_on = false;
+static _Atomic uint64_t g_plc_found = 0;
+static _Atomic uint64_t g_plc_missing = 0;
+
+static uint64_t plc_hash(const char *s) {
+  uint64_t h = 1469598103934665603ULL;
+  for (; *s; s++) {
+    h ^= (uint8_t)*s;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void plc_report(void) {
+  fprintf(stderr, "placement: %llu empty-board plays corrected, %llu not in the "
+          "table (corrected by 0)\n",
+          (unsigned long long)atomic_load(&g_plc_found),
+          (unsigned long long)atomic_load(&g_plc_missing));
+}
+
+static void plc_load(void) {
+  const char *path = getenv("MAGPIE_VMODEL_PLACEMENT");
+  if (!path || !path[0] || g_plc_on) return;
+  const char *typ = getenv("MAGPIE_VMODEL_PTYPICAL");
+  if (!typ || !typ[0]) log_fatal("placement: MAGPIE_VMODEL_PTYPICAL is required");
+  const char *k = getenv("MAGPIE_VMODEL_PLACEMENT_K");
+  if (k && k[0]) g_plc_k = atof(k);
+  FILE *f = fopen(typ, "r");
+  if (!f) log_fatal("placement: cannot open %s", typ);
+  char line[256];
+  int ntyp = 0;
+  while (fgets(line, sizeof(line), f)) {
+    int len;
+    char nb[16];
+    double mean;
+    if (sscanf(line, "%d,%15[^,],%lf", &len, nb, &mean) != 3) continue;
+    if (len < 0 || len >= 16) continue;
+    const int b = strcmp(nb, "all") == 0 ? 8 : atoi(nb);
+    if (b < 0 || b > 8) continue;
+    g_plc_typ[len][b] = mean;
+    g_plc_typ_have[len][b] = true;
+    ntyp++;
+  }
+  fclose(f);
+  f = fopen(path, "r");
+  if (!f) log_fatal("placement: cannot open %s", path);
+  uint64_t cap = 1;
+  while (cap < 2 * 16000000ULL) cap <<= 1;
+  g_plc_slots = calloc_or_die(cap, sizeof(PlcSlot));
+  g_plc_mask = cap - 1;
+  size_t arena_cap = 1 << 24, arena_len = 1;  // offset 0 = empty
+  g_plc_arena = malloc_or_die(arena_cap);
+  uint64_t n = 0;
+  while (fgets(line, sizeof(line), f)) {
+    char *tab = strchr(line, '\t');
+    if (!tab) continue;
+    *tab = '\0';
+    if (strcmp(line, "move") == 0) continue;  // header
+    const size_t kl = strlen(line) + 1;
+    if (arena_len + kl > arena_cap) {
+      arena_cap *= 2;
+      g_plc_arena = realloc_or_die(g_plc_arena, arena_cap);
+    }
+    if (arena_len + kl > UINT32_MAX) log_fatal("placement: table too large");
+    memcpy(g_plc_arena + arena_len, line, kl);
+    uint64_t h = plc_hash(line) & g_plc_mask;
+    while (g_plc_slots[h].off != 0) h = (h + 1) & g_plc_mask;
+    g_plc_slots[h].off = (uint32_t)arena_len;
+    g_plc_slots[h].v = (float)atof(tab + 1);
+    arena_len += kl;
+    if (++n > cap / 2) log_fatal("placement: more than %llu moves", (unsigned long long)(cap / 2));
+  }
+  fclose(f);
+  g_plc_on = true;
+  atexit(plc_report);
+  fprintf(stderr, "placement: %llu opening plays from %s, %d typical values from %s, "
+          "K %.3f\n", (unsigned long long)n, path, ntyp, typ, g_plc_k);
+}
+
+// The placement correction (win% points) of an empty-board play written as
+// magpie writes it; false when the play is not in the table.
+static bool plc_corr(const char *move_str, double *corr) {
+  char key[64];
+  const char *sp = strchr(move_str, ' ');
+  if (!sp || sp - move_str > 4) return false;
+  const char *word = sp + 1;
+  if (move_str[0] >= '0' && move_str[0] <= '9') {
+    snprintf(key, sizeof(key), "%s", move_str);
+  } else {  // down "H4 WORD" -> its across mirror "8D WORD"
+    const int row = atoi(move_str + 1);
+    if (row < 1 || row > 15) return false;
+    snprintf(key, sizeof(key), "8%c %s", 'A' + row - 1, word);
+  }
+  uint64_t h = plc_hash(key) & g_plc_mask;
+  while (g_plc_slots[h].off != 0) {
+    if (strcmp(g_plc_arena + g_plc_slots[h].off, key) == 0) {
+      int len = 0, nb = 0;
+      for (const char *c = word; *c; c++) {
+        len++;
+        nb += (*c >= 'a' && *c <= 'z');
+      }
+      double typ = 0.0;
+      if (len < 16 && nb < 8 && g_plc_typ_have[len][nb]) typ = g_plc_typ[len][nb];
+      else if (len < 16 && g_plc_typ_have[len][8]) typ = g_plc_typ[len][8];
+      *corr = g_plc_slots[h].v - typ;
+      return true;
+    }
+    h = (h + 1) & g_plc_mask;
+  }
+  return false;
+}
+
 static const Move *vmodel_pick_top_move(AutoplayWorker *autoplay_worker,
                                         GameRunner *game_runner) {
   AutoplaySharedData *shared = game_runner->shared_data;
   if (!shared->vmodel_any_loaded) return NULL;
+  // MAGPIE_VMODEL_PICK_PLAYER=<0|1>: only that player's empty-board turns use
+  // the T1-T6 models (the other plays HastyBot). Unset: both players, as before.
+  {
+    static int pick_player = -2;
+    if (pick_player == -2) {
+      const char *e = getenv("MAGPIE_VMODEL_PICK_PLAYER");
+      pick_player = (e && e[0] != '\0') ? atoi(e) : -1;
+    }
+    if (pick_player >= 0 &&
+        game_get_player_on_turn_index(game_runner->game) != pick_player) {
+      return NULL;
+    }
+  }
   // turn_number is 0-indexed; convert to 1-indexed game turn.
   const int game_turn = game_runner->turn_number + 1;
   if (game_turn < 1 || game_turn > 6) return NULL;
@@ -3750,7 +4102,7 @@ static const Move *vmodel_pick_top_move(AutoplayWorker *autoplay_worker,
     int unseen93[VMH_NT];
     for (int t = 0; t < VMH_NT; t++) unseen93[t] = full_bag[t];
     for (int k = 0; k < rack_len; k++) unseen93[rack_idx[k]]--;
-    if (!tl_vmh_tc) tl_vmh_tc = vmh_turn_cache_create();
+    ap_tl_vmh(&tl_vmh_tc);
     vmh_turn_begin(tl_vmh_tc, hmod, rack_idx, rack_len, unseen93, vmh_static_cb,
                    (void *)shared->vmodel_static_leaves);
   }
@@ -3770,6 +4122,7 @@ static const Move *vmodel_pick_top_move(AutoplayWorker *autoplay_worker,
   VmCacheEntry cache[VMCACHE_SLOTS];
   memset(cache, 0, sizeof(cache));
   uint64_t local_hits = 0, local_misses = 0;
+  uint64_t plc_found = 0, plc_missing = 0;
 
   Rack leave_rack;
   rack_set_dist_size(&leave_rack, rack_get_dist_size(player_rack));
@@ -3814,6 +4167,18 @@ static const Move *vmodel_pick_top_move(AutoplayWorker *autoplay_worker,
       local_misses++;
     } else {
       local_hits++;
+    }
+    if (kind == 2 && g_plc_on && p >= 0.0f) {
+      char ms[64];
+      move_get_string(m, game_get_board(game), game_get_ld(game), false, ms,
+                      sizeof(ms));
+      double corr;
+      if (plc_corr(ms, &corr)) {
+        p += (float)(g_plc_k * corr / 100.0);
+        plc_found++;
+      } else {
+        plc_missing++;
+      }
     }
     if (p < 0.0f) continue;  // unscored (stratum/bucket missing)
     // Round to 4 decimal places (0.01%) before tie-breaking: model SE on
@@ -3878,6 +4243,8 @@ static const Move *vmodel_pick_top_move(AutoplayWorker *autoplay_worker,
     }
   }
   // Roll up cache stats once per call (cheaper than per-move atomics).
+  if (plc_found) atomic_fetch_add_explicit(&g_plc_found, plc_found, memory_order_relaxed);
+  if (plc_missing) atomic_fetch_add_explicit(&g_plc_missing, plc_missing, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_vmodel_cache_hits, local_hits,
                             memory_order_relaxed);
   atomic_fetch_add_explicit(&g_vmodel_cache_misses, local_misses,
@@ -4020,10 +4387,23 @@ static void pp_record_pick(Game *game, const Move *m, int from_model) {
     atomic_fetch_add_explicit(&g_pp_pick_s[idx], 1, memory_order_relaxed);
 }
 
+// What the last vmodel_endgame_pick_move on this thread decided, for the heat
+// picker's rules (autoplay_vmh_rules_pick, 2026-12-11).
+static _Thread_local double tl_pick_win = -1.0;
+static _Thread_local double tl_pick_pass_win = -1.0;
+static _Thread_local bool tl_pick_pass_allowed = false;
+static _Thread_local bool tl_pick_pass_out = false;
+static _Thread_local bool tl_pick_exch_allowed = true;
+
 static const Move *vmodel_endgame_pick_move(Game *game,
                                             VModel *const *vmodels_by_bag,
                                             const StaticLeaves *sl,
                                             int worker_index, MoveList *ml) {
+  tl_pick_win = -1.0;
+  tl_pick_pass_win = -1.0;
+  tl_pick_pass_allowed = false;
+  tl_pick_pass_out = false;
+  tl_pick_exch_allowed = true;
   const Bag *bag = game_get_bag(game);
   const int bag_key = bag_get_letters(bag) + (RACK_SIZE);
   if (bag_key < 0 || bag_key >= VMODEL_MAX_BAG) return NULL;
@@ -4067,6 +4447,14 @@ static const Move *vmodel_endgame_pick_move(Game *game,
       .target_equity = EQUITY_MAX_VALUE,
       .tiles_played_bv = NULL, .initial_tiles_bv = 0};
   generate_moves(&gen_args);
+  // 2026-12-16 (user "nothing should have a fallback"): a full list means movegen
+  // dropped the lowest-equity moves. Grow the list and generate again until every
+  // move fits (heatpick lines hit 100000 with two blanks). Counted below.
+  while (move_list_get_count(ml) >= move_list_get_capacity(ml)) {
+    atomic_fetch_add_explicit(&g_vmodel_eg_list_full, 1, memory_order_relaxed);
+    move_list_resize(ml, 2 * move_list_get_capacity(ml));
+    generate_moves(&gen_args);
+  }
   // The sort only fixes which of several equal-win% moves is picked: the first
   // in equity order. compare_moves is a TOTAL order on move content (equity,
   // score, type, row, col, dir, tiles), so the same move can be found in one
@@ -4086,18 +4474,8 @@ static const Move *vmodel_endgame_pick_move(Game *game,
     atomic_fetch_add_explicit(&g_vmodel_eg_null_nomoves, 1, memory_order_relaxed);
     return NULL;
   }
-  // A full list means movegen produced at least as many moves as the list can
-  // hold, so the min-heap DROPPED the lowest-equity ones -- exactly the moves a
-  // win%-argmax might have wanted. Count it and say so; never truncate quietly.
-  if (n_moves >= move_list_get_capacity(ml)) {
-    atomic_fetch_add_explicit(&g_vmodel_eg_list_full, 1, memory_order_relaxed);
-    static int warned_full = 0;
-    if (warned_full++ < 4) {
-      fprintf(stderr, "vmodel: MOVE LIST SATURATED (%d moves, capacity %d) -- "
-              "low-equity moves were dropped before ranking. Raise "
-              "MAGPIE_VMODEL_MOVE_CAP.\n", n_moves, move_list_get_capacity(ml));
-    }
-  }
+  // (A full list is grown and regenerated right after generate_moves above, so
+  // no move is ever dropped; g_vmodel_eg_list_full counts the regrowths.)
 
   uint8_t rack_idx[16];
   int rack_len = vmodel_extract_rack_indices(player_rack, rack_idx, 16);
@@ -4125,7 +4503,7 @@ static const Move *vmodel_endgame_pick_move(Game *game,
   VModelTurnCache *tc = (tc_on && !hmod) ? vmodel_turn_cache_get() : NULL;
   if (tc) vmodel_turn_cache_begin(tc, model, rack_idx, rack_len, unseen, sl);
   if (hmod) {
-    if (!tl_vmh_tc) tl_vmh_tc = vmh_turn_cache_create();
+    ap_tl_vmh(&tl_vmh_tc);
     vmh_turn_begin(tl_vmh_tc, hmod, rack_idx, rack_len, unseen, vmh_static_cb,
                    (void *)sl);
   }
@@ -4136,7 +4514,9 @@ static const Move *vmodel_endgame_pick_move(Game *game,
   // Counted locally and published once per call. These were atomic increments
   // on a single shared counter, once per scored move from all 256 threads --
   // billions per rung, each bouncing the cache line between cores and sockets.
-  uint64_t n_scored = 0, n_unscored = 0;
+  uint64_t n_scored = 0, n_unscored = 0, dbg_nan = 0, dbg_skip_kind = 0;
+  float dbg_p0 = -9.0f;
+  int dbg_kind0 = -1, dbg_diff0 = 0, dbg_ll0 = -1;
   // EXCHANGE STANDOFF GUARD (2026-10-30): an exchange is a scoreless turn too, but
   // only passes were guarded. In decided self-play games the side that loses the
   // six-pass tally, barred from passing at 4 scoreless turns, exchanged instead and
@@ -4147,11 +4527,13 @@ static const Move *vmodel_endgame_pick_move(Game *game,
   {
     const int zeros = game_get_consecutive_scoreless_turns(game);
     const int maxz = game_get_max_scoreless_turns(game);
-    if (zeros + 1 >= maxz - 1 && pp_sixpass_diff(game, on, pre_diff) <= 0) {
+    if (!tl_pick_forced_scoreless && zeros + 1 >= maxz - 1 &&
+        pp_sixpass_diff(game, on, pre_diff) <= 0) {
       exch_allowed = false;
       atomic_fetch_add_explicit(&g_exch_guard_blocked, 1, memory_order_relaxed);
     }
   }
+  tl_pick_exch_allowed = exch_allowed;
   // strategy 2: every scored candidate (for the tie rule) and whether a bingo is legal
   typedef struct { Move *m; float p; int8_t kind; uint8_t llen; uint8_t leave[8]; int diff; }
       S2Cand;
@@ -4168,7 +4550,7 @@ static const Move *vmodel_endgame_pick_move(Game *game,
       case GAME_EVENT_TILE_PLACEMENT_MOVE: kind = 2; break;
       default: continue;
     }
-    if (kind == 1 && !exch_allowed) continue;
+    if (kind == 1 && !exch_allowed) { dbg_skip_kind++; continue; }
     // Passing is considered ONLY in the guarded pass block below. movegen DOES
     // emit a pass here (MAGPIE_VMODEL_PICK_TEST, 2026-10-20: a bag-8 position at
     // 5 scoreless turns, 100 behind, picked this unguarded pass -- passing into a
@@ -4221,6 +4603,8 @@ static const Move *vmodel_endgame_pick_move(Game *game,
       }
     }
     n_scored++;
+    if (n_scored == 1) { dbg_p0 = p; dbg_kind0 = kind; dbg_diff0 = diff; dbg_ll0 = leave_len; }
+    if (isnan(p)) dbg_nan++;
     if (p < 0.0f) {  // unscored (stratum/bucket missing)
       n_unscored++;
       continue;
@@ -4229,7 +4613,7 @@ static const Move *vmodel_endgame_pick_move(Game *game,
     if (g_s2_on) {
       if (s2_n >= s2c_cap) {
         s2c_cap = s2c_cap ? 2 * s2c_cap : 1024;
-        s2c = realloc_or_die(s2c, sizeof(*s2c) * (size_t)s2c_cap);
+        s2c = realloc_or_die(s2c, sizeof(*s2c) * (size_t)s2c_cap); heat_tl_track((void **)&s2c, ap_tl_free_mem);
       }
       S2Cand *c = &s2c[s2_n++];
       c->m = m; c->p = p_round; c->kind = (int8_t)kind; c->diff = diff;
@@ -4266,7 +4650,7 @@ static const Move *vmodel_endgame_pick_move(Game *game,
     static _Thread_local Move **vs = NULL;
     static _Thread_local int vs_cap = 0;
     if (n_moves > vs_cap) {
-      vs = realloc_or_die(vs, sizeof(*vs) * (size_t)n_moves);
+      vs = realloc_or_die(vs, sizeof(*vs) * (size_t)n_moves); heat_tl_track((void **)&vs, ap_tl_free_mem);
       vs_cap = n_moves;
     }
     for (int i = 0; i < n_moves; i++) vs[i] = move_list_get_move(ml, i);
@@ -4340,24 +4724,27 @@ static const Move *vmodel_endgame_pick_move(Game *game,
   // ending. Below that the model decides. Symmetric: both sides run this
   // picker, so whoever LOSES the tally breaks the standoff on what would be
   // their third pass.
-  bool pass_allowed = !no_pass;
+  const bool forced = tl_pick_forced_scoreless;
+  bool pass_allowed = !no_pass || forced;
   // WINNING PASS-OUT (2026-10-20): if this pass is the LAST scoreless turn it
   // ends the game, and s6 > 0 means we win that ending even if the opponent
   // holds the cheapest possible rack -- a certain win, so score it 1.0 instead
   // of asking the pass model, which does not know the game is ending.
   bool pass_wins_outright = false;
+  float pass_end_value = -1.0f;   // forced turn: a game-ending pass, tied or lost
   if (pass_allowed) {
     const int zeros = game_get_consecutive_scoreless_turns(game);
     const int maxz = game_get_max_scoreless_turns(game);
     if (zeros + 1 >= maxz - 1) {   // this pass reaches the end, or lets opp end it
       const int s6 = pp_sixpass_diff(game, on, pre_diff);
-      if (s6 <= 0) pass_allowed = false;   // we would lose the six-pass ending
-      else if (zeros + 1 >= maxz) pass_wins_outright = true;
+      if (s6 > 0 && zeros + 1 >= maxz) pass_wins_outright = true;
+      else if (s6 <= 0 && !forced) pass_allowed = false;   // we would lose the ending
+      else if (s6 <= 0 && zeros + 1 >= maxz) pass_end_value = s6 == 0 ? 0.5f : 0.0f;
     }
   }
   // strategy 2 pass filter (bags 10-91; not a certain winning pass-out)
   const bool s2_mine = g_s2_on && (g_s2_player < 0 || on == g_s2_player);
-  if (pass_allowed && s2_mine && g_s2_filter_on && !pass_wins_outright &&
+  if (pass_allowed && !forced && s2_mine && g_s2_filter_on && !pass_wins_outright &&
       bag_key >= g_s2_filter_min[on] && bag_key <= 91) {
     if (s2_n == 0) {
       atomic_fetch_add_explicit(&g_s2_pass_kept_only, 1, memory_order_relaxed);
@@ -4389,6 +4776,8 @@ static const Move *vmodel_endgame_pick_move(Game *game,
     float p;
     if (pass_wins_outright) {
       p = 1.0f;
+    } else if (pass_end_value >= 0.0f) {
+      p = pass_end_value;
     } else if (hmod) {
       // the pass rows were fit on sixpass_diff where the model says so
       int pd = pre_diff;
@@ -4404,10 +4793,11 @@ static const Move *vmodel_endgame_pick_move(Game *game,
     }
     if (p >= 0.0f) {
       const float p_round = roundf(p * 10000.0f) / 10000.0f;
+      tl_pick_pass_win = p_round;
       if (g_s2_on) {   // the pass as a tie-rule candidate (diff = raw lead here)
         if (s2_n >= s2c_cap) {
           s2c_cap = s2c_cap ? 2 * s2c_cap : 1024;
-          s2c = realloc_or_die(s2c, sizeof(*s2c) * (size_t)s2c_cap);
+          s2c = realloc_or_die(s2c, sizeof(*s2c) * (size_t)s2c_cap); heat_tl_track((void **)&s2c, ap_tl_free_mem);
         }
         S2Cand *c = &s2c[s2_n++];
         c->m = spare; c->p = p_round; c->kind = 0; c->diff = pre_diff;
@@ -4444,7 +4834,7 @@ static const Move *vmodel_endgame_pick_move(Game *game,
     for (int i = 0; i < s2_n; i++) nt += s2c[i].p >= floor_p;
     if (smod && nt >= 2) {
       atomic_fetch_add_explicit(&g_s2_tie_sets, 1, memory_order_relaxed);
-      if (!tl_vmh_tc_spr) tl_vmh_tc_spr = vmh_turn_cache_create();
+      ap_tl_vmh(&tl_vmh_tc_spr);
       vmh_turn_begin(tl_vmh_tc_spr, smod, rack_idx, rack_len, unseen, vmh_static_cb,
                      (void *)sl);
       Move *pick = NULL;
@@ -4474,12 +4864,188 @@ static const Move *vmodel_endgame_pick_move(Game *game,
       }
     }
   }
+  if (!best_move && !forced && (dbg_skip_kind > 0 || !pass_allowed)) {
+    // the guards removed every move: a scoreless turn is forced (see
+    // tl_pick_forced_scoreless). Regenerates into ml; this call's list is unused.
+    atomic_fetch_add_explicit(&g_vmodel_eg_forced, 1, memory_order_relaxed);
+    tl_pick_forced_scoreless = true;
+    const Move *fm =
+        vmodel_endgame_pick_move(game, vmodels_by_bag, sl, worker_index, ml);
+    tl_pick_forced_scoreless = false;
+    return fm;
+  }
   if (best_move)
     atomic_fetch_add_explicit(&g_vmodel_eg_picked, 1, memory_order_relaxed);
-  else
+  else {
     atomic_fetch_add_explicit(&g_vmodel_eg_null_unscored, 1,
                               memory_order_relaxed);
+    // 2026-12-16 (heatpick bag-82 hole): say why nothing was picked
+    fprintf(stderr, "vmodel: NO PICK at bag key %d (forced %d): %d moves, %llu exch blocked, %llu scored "
+            "(%llu unscored, %llu NaN), hmod bag %d, pass_allowed %d, first p %.6f kind %d "
+            "diff %d leave_len %d\n", bag_key, (int)forced, n_moves,
+            (unsigned long long)dbg_skip_kind,
+            (unsigned long long)n_scored, (unsigned long long)n_unscored,
+            (unsigned long long)dbg_nan, hmod ? hmod->bag : -1, (int)pass_allowed,
+            (double)dbg_p0, dbg_kind0, dbg_diff0, dbg_ll0);
+  }
+  tl_pick_win = best_move ? best_win : -1.0;
+  tl_pick_pass_allowed = pass_allowed;
+  tl_pick_pass_out = pass_wins_outright;
   return best_move;  // NULL -> nothing scoreable -> caller keeps HastyBot
+}
+
+// 2026-12-14 (user: "make T1-T6 usable inside heatpick"): the empty board for the
+// heat picker. On an empty board every earlier turn was a pass or an exchange, so
+// the game turn = consecutive scoreless turns + 1 (T6 from the 6th on).
+const VModelHier *autoplay_vmh_turn_model(const Game *game) {
+  if (!g_vmh_use || board_get_tiles_played(game_get_board(game)) != 0) {
+    return NULL;
+  }
+  int turn = game_get_consecutive_scoreless_turns(game) + 1;
+  if (turn > 6) turn = 6;
+  return g_vmh_turn[turn];
+}
+
+// The placement term (win%, = vmodel_pick_top_move's K * corr / 100) of a play on
+// the empty board; 0 when placement is off, the move is not a play, or not in the
+// table.
+double autoplay_placement_term(const Game *game, const Move *m) {
+  if (!g_plc_on || move_get_type(m) != GAME_EVENT_TILE_PLACEMENT_MOVE ||
+      board_get_tiles_played(game_get_board(game)) != 0) {
+    return 0.0;
+  }
+  char ms[64];
+  move_get_string(m, game_get_board(game), game_get_ld(game), false, ms,
+                  sizeof(ms));
+  double corr;
+  if (plc_corr(ms, &corr)) {
+    atomic_fetch_add_explicit(&g_plc_found, 1, memory_order_relaxed);
+    return g_plc_k * corr / 100.0;
+  }
+  atomic_fetch_add_explicit(&g_plc_missing, 1, memory_order_relaxed);
+  return 0.0;
+}
+
+// The empty-board picker for the heat picker's rules: vmodel_pick_top_move's
+// scoring (turn model + placement, win% rounded to 4 dp, ties -> equity order, a
+// pass must beat the best move strictly; no guards, no strategy 2 -- as the live
+// bot's vbot_server.pick on the empty board).
+static const Move *vmh_empty_rules_pick(Game *game, MoveList *ml,
+                                        AutoplayRulesPick *out) {
+  if (out) {
+    out->win = -1.0;
+    out->pass_win = -1.0;
+    out->pass_allowed = false;
+    out->pass_wins_outright = false;
+    out->exch_allowed = true;
+  }
+  const VModelHier *hmod = autoplay_vmh_turn_model(game);
+  if (!hmod) return NULL;
+  const MoveGenArgs gen_args = {.game = game,
+                                .move_list = ml,
+                                .move_record_type = MOVE_RECORD_ALL,
+                                .move_sort_type = MOVE_SORT_EQUITY,
+                                .override_kwg = NULL,
+                                .eq_margin_movegen = 0,
+                                .target_equity = EQUITY_MAX_VALUE,
+                                .tiles_played_bv = NULL,
+                                .initial_tiles_bv = 0};
+  generate_moves(&gen_args);
+  move_list_sort_moves(ml);
+  const int n_moves = move_list_get_count(ml);
+  const int on = game_get_player_on_turn_index(game);
+  Rack *rack = player_get_rack(game_get_player(game, on));
+  uint8_t rack_idx[16];
+  const int rack_len = vmodel_extract_rack_indices(rack, rack_idx, 16);
+  const int pre_diff =
+      equity_to_int(player_get_score(game_get_player(game, on))) -
+      equity_to_int(player_get_score(game_get_player(game, 1 - on)));
+  static const uint8_t full_bag[VMH_NT] = {2, 9, 2, 2, 4, 12, 2, 3, 2, 9, 1, 1, 4, 2,
+                                           6, 8, 2, 1, 6, 4, 6, 4, 2, 2, 1, 2, 1};
+  int unseen93[VMH_NT];
+  for (int t = 0; t < VMH_NT; t++) unseen93[t] = full_bag[t];
+  for (int k = 0; k < rack_len; k++) unseen93[rack_idx[k]]--;
+  ap_tl_vmh(&tl_vmh_tc);
+  vmh_turn_begin(tl_vmh_tc, hmod, rack_idx, rack_len, unseen93, vmh_static_cb,
+                 (void *)g_vmh_static_leaves);
+  Move *best_move = NULL;
+  float best_win = -1.0f;
+  Rack leave_rack;
+  rack_set_dist_size(&leave_rack, rack_get_dist_size(rack));
+  for (int i = 0; i < n_moves; i++) {
+    Move *m = move_list_get_move(ml, i);
+    int kind;
+    switch (move_get_type(m)) {
+    case GAME_EVENT_EXCHANGE:
+      kind = 1;
+      break;
+    case GAME_EVENT_TILE_PLACEMENT_MOVE:
+      kind = 2;
+      break;
+    default:
+      continue;
+    }
+    rack_reset(&leave_rack);
+    get_leave_for_move(m, game, &leave_rack);
+    uint8_t leave_idx[16];
+    const int leave_len = vmodel_extract_rack_indices(&leave_rack, leave_idx, 16);
+    int diff = pre_diff;
+    if (kind == 2) diff += equity_to_int(move_get_score(m));
+    float p = (float)vmh_turn_predict(tl_vmh_tc, leave_idx, leave_len, kind, diff);
+    if (p < 0.0f) continue;
+    if (kind == 2) p += (float)autoplay_placement_term(game, m);
+    const float p_round = roundf(p * 10000.0f) / 10000.0f;
+    if (p_round > best_win) {
+      best_win = p_round;
+      best_move = m;
+    }
+  }
+  int pd = pre_diff;
+  if (hmod->pass_sixpass) {
+    uint8_t rc[VMH_NT] = {0};
+    for (int k = 0; k < rack_len; k++) rc[rack_idx[k]]++;
+    pd = vmodel_hier_sixpass_diff(rc, unseen93, pre_diff);
+  }
+  const float p_pass =
+      (float)vmh_turn_predict(tl_vmh_tc, rack_idx, rack_len, 0, pd);
+  if (p_pass >= 0.0f) {
+    const float pp_round = roundf(p_pass * 10000.0f) / 10000.0f;
+    if (out) {
+      out->pass_win = pp_round;
+      out->pass_allowed = true;
+    }
+    if (pp_round > best_win) {
+      Move *spare = move_list_get_spare_move(ml);
+      move_set_as_pass(spare);
+      best_win = pp_round;
+      best_move = spare;
+    }
+  }
+  if (out) out->win = best_move ? best_win : -1.0;
+  return best_move;
+}
+
+const Move *autoplay_vmh_rules_pick(Game *game, MoveList *ml,
+                                    AutoplayRulesPick *out) {
+  if (board_get_tiles_played(game_get_board(game)) == 0) {
+    return vmh_empty_rules_pick(game, ml, out);
+  }
+  static VModel *const no_bucketed[VMODEL_MAX_BAG] = {0};
+  const Move *m =
+      vmodel_endgame_pick_move(game, no_bucketed, g_vmh_static_leaves, 0, ml);
+  if (out) {
+    out->win = tl_pick_win;
+    out->pass_win = tl_pick_pass_win;
+    out->pass_allowed = tl_pick_pass_allowed;
+    out->pass_wins_outright = tl_pick_pass_out;
+    out->exch_allowed = tl_pick_exch_allowed;
+  }
+  return m;
+}
+
+const VModelHier *autoplay_vmh_spread_model(int bag_key) {
+  return bag_key >= 0 && bag_key < VMH_MAX_BAG ? g_vmh_spread_by_bag[bag_key]
+                                               : NULL;
 }
 
 // MAGPIE_TRAJECTORY_MIN_BAG: true once the on-turn position's unseen count (the
@@ -4864,6 +5430,19 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
   // Precomputed picks table tried FIRST (~200ns binary-search lookup),
   // inference fallback (movegen + per-move scoring) tried SECOND
   // (~tens of µs per call). Both gated identically.
+  // Pool heat 2-ply picker (MAGPIE_HEAT_PICK, heat_pick.h), for one player.
+  if (!move && heat_pick_enabled_for(player_on_turn_index)) {
+    // previous_move is the opponent's move just made, once a turn is played.
+    const Move *heat_move = heat_pick_move(
+        game, game_runner->turn_number > 0 ? &game_runner->previous_move
+                                           : NULL);
+    if (heat_move) {
+      Move *spare = move_list_get_spare_move(
+          autoplay_worker->move_lists[player_on_turn_index]);
+      move_copy(spare, heat_move);
+      move = spare;
+    }
+  }
   if (!move) {
     move = try_vmodel_picks_pick(autoplay_worker, game_runner);
   }
@@ -5294,6 +5873,9 @@ const Move *game_runner_play_move(AutoplayWorker *autoplay_worker,
   // per-game buffer (commits on normal game end; 6-pass terminus discarded).
   // Active only when MAGPIE_TRAJECTORY_RECORDER=<dir> is set at startup.
   eb_stage_trajectory_row(game_runner, game, move, player_on_turn_index);
+
+  // Kept-leave counts (MAGPIE_LEAVE_COUNT_OUT, leave_counter.h).
+  leave_counter_record(game, move);
 
   play_move(move, game, NULL);
 
@@ -9576,6 +10158,9 @@ void *autoplay_worker(void *uncasted_autoplay_worker) {
       game_runner2 = game_runner_create(autoplay_worker);
     }
     autoplay_single_generation(autoplay_worker, game_runner1, game_runner2);
+    if (autoplay_worker->shared_data->solver_total_threads > 0) {
+      atomic_fetch_sub(&autoplay_worker->shared_data->solver_active_workers, 1);
+    }
     game_runner_destroy(game_runner2);
     break;
   case AUTOPLAY_TYPE_LEAVE_GEN:
@@ -9768,6 +10353,19 @@ void autoplay(const AutoplayArgs *args, AutoplayResults *autoplay_results,
   }
   shared_data->solver_num_threads = autoplay_solver_num_threads(
       args->total_num_threads, num_concurrent_games);
+  peg_study_init();
+  {
+    const char *reclaim_env = getenv("MAGPIE_AUTOPLAY_SOLVER_RECLAIM");
+    if (reclaim_env != NULL && atoi(reclaim_env) > 0 &&
+        args->type == AUTOPLAY_TYPE_DEFAULT) {
+      // Every worker decrements this once, when it has no more games.
+      shared_data->solver_total_threads = args->total_num_threads;
+      atomic_store(&shared_data->solver_active_workers, autoplay_num_threads);
+      printf("autoplay: solver threads reclaimed from finished workers "
+             "(%d total, %d workers)\n",
+             args->total_num_threads, autoplay_num_threads);
+    }
+  }
 
   if (is_patgen_mode) {
     // We can use player index 0 here since it is guaranteed that the

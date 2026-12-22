@@ -1085,6 +1085,83 @@ void rv_sim_reset(RandomVariables *rvs, const SimArgs *sim_args) {
   simmer_prepare_census_rollout(simmer, sim_args);
 }
 
+// RANDOM_VARIABLES_CALLBACK: arm k's seeds are its sample ordinals 0, 1, 2, ...
+// -- the same stream for every arm, so the n-th samples of two arms share
+// their luck (the caller builds world n from n alone).
+typedef struct RVCallback {
+  rvs_callback_t callback;
+  void *ctx;
+  uint64_t num_arms;
+  _Atomic uint64_t *next;
+} RVCallback;
+
+static uint64_t rv_callback_next_seed(RandomVariables *rvs, const uint64_t k) {
+  RVCallback *rv = (RVCallback *)rvs->data;
+  return atomic_fetch_add(&rv->next[k], 1);
+}
+
+static uint64_t rv_callback_peek_seed(RandomVariables *rvs, const uint64_t k,
+                                      const uint64_t ahead) {
+  RVCallback *rv = (RVCallback *)rvs->data;
+  return atomic_load(&rv->next[k]) + ahead;
+}
+
+static double rv_callback_sample(RandomVariables *rvs, const uint64_t k,
+                                 const uint64_t reserved_seed,
+                                 const int thread_index,
+                                 const uint64_t __attribute__((unused))
+                                 sample_count,
+                                 BAILogger __attribute__((unused)) *
+                                     bai_logger) {
+  RVCallback *rv = (RVCallback *)rvs->data;
+  const uint64_t n = reserved_seed != RVS_SEED_UNRESERVED
+                         ? reserved_seed
+                         : rv_callback_next_seed(rvs, k);
+  return rv->callback(rv->ctx, k, n, thread_index);
+}
+
+static bool rv_callback_are_similar(RandomVariables __attribute__((unused)) *
+                                        rvs,
+                                    const int __attribute__((unused)) i,
+                                    const int __attribute__((unused)) j) {
+  return false;
+}
+
+static void rv_callback_destroy(RandomVariables *rvs) {
+  RVCallback *rv = (RVCallback *)rvs->data;
+  free(rv->next);
+  free(rv);
+}
+
+static void rv_callback_reset(RandomVariables *rvs,
+                              const RandomVariablesArgs *rvs_args) {
+  RVCallback *rv = (RVCallback *)rvs->data;
+  if (rv->num_arms != rvs_args->num_rvs) {
+    free(rv->next);
+    rv->next = malloc_or_die(sizeof(_Atomic uint64_t) * rvs_args->num_rvs);
+    rv->num_arms = rvs_args->num_rvs;
+  }
+  for (uint64_t k = 0; k < rv->num_arms; k++) {
+    atomic_init(&rv->next[k], 0);
+  }
+  rv->callback = rvs_args->callback;
+  rv->ctx = rvs_args->callback_ctx;
+}
+
+static void rv_callback_create(RandomVariables *rvs,
+                               const RandomVariablesArgs *rvs_args) {
+  rvs->sample_func = rv_callback_sample;
+  rvs->similar_func = rv_callback_are_similar;
+  rvs->destroy_data_func = rv_callback_destroy;
+  rvs->get_best_arm_index_func = rv_unsupported_get_best_arm_index;
+  rvs->next_seed_func = rv_callback_next_seed;
+  rvs->peek_seed_func = rv_callback_peek_seed;
+  rvs->arms_share_seeds = true;
+  RVCallback *rv = calloc_or_die(1, sizeof(RVCallback));
+  rvs->data = rv;
+  rv_callback_reset(rvs, rvs_args);
+}
+
 RandomVariables *rvs_create(const RandomVariablesArgs *rvs_args) {
   RandomVariables *rvs = malloc_or_die(sizeof(RandomVariables));
   rvs->next_seed_func = NULL;
@@ -1117,6 +1194,9 @@ RandomVariables *rvs_create(const RandomVariablesArgs *rvs_args) {
   case RANDOM_VARIABLES_SIMMED_PLAYS:
     rv_sim_create(rvs, rvs_args->sim_args, rvs_args->sim_results);
     break;
+  case RANDOM_VARIABLES_CALLBACK:
+    rv_callback_create(rvs, rvs_args);
+    break;
   }
   return rvs;
 }
@@ -1139,6 +1219,9 @@ void rvs_reset(RandomVariables *rvs, const RandomVariablesArgs *rvs_args) {
     break;
   case RANDOM_VARIABLES_SIMMED_PLAYS:
     rv_sim_reset(rvs, rvs_args->sim_args);
+    break;
+  case RANDOM_VARIABLES_CALLBACK:
+    rv_callback_reset(rvs, rvs_args);
     break;
   }
 }

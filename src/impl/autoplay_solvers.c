@@ -15,14 +15,18 @@
 #include "../ent/player.h"
 #include "../ent/thread_control.h"
 #include "../ent/transposition_table.h"
+#include "../compat/ctime.h"
+#include "../str/move_string.h"
 #include "../util/io_util.h"
 #include "../util/string_util.h"
+#include "cgp.h"
 #include "endgame.h"
 #include "move_gen.h"
 #include "peg.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 enum {
@@ -339,11 +343,21 @@ static const Move *autoplay_solver_solve_peg(
     ThreadControl *run_thread_control, bool record, ErrorStack *error_stack) {
   ThreadControl *thread_control =
       autoplay_solver_thread_control_create(run_thread_control);
+  // No time limit by default: the schedule bounds the work.
+  // MAGPIE_AUTOPLAY_PEG_SECONDS sets a per-turn budget; PEG then returns the
+  // last fully completed stage's ranking (see peg.h).
+  double peg_seconds = 0.0;
+  const char *peg_seconds_env = getenv("MAGPIE_AUTOPLAY_PEG_SECONDS");
+  if (peg_seconds_env != NULL) {
+    peg_seconds = atof(peg_seconds_env);
+    if (peg_seconds < 0.0) {
+      peg_seconds = 0.0;
+    }
+  }
   PegArgs peg_args;
   peg_args_fill(
-      game, thread_control, num_threads,
-      // No time limit: the schedule bounds the work.
-      /*time_budget_seconds=*/0.0, /*max_stage=*/0, /*greedy_seed_only=*/false,
+      game, thread_control, num_threads, peg_seconds, /*max_stage=*/0,
+      /*greedy_seed_only=*/false,
       settings->peg_stage_top_k, settings->peg_num_stages, /*inner_top_k=*/0,
       settings->peg_pessimistic ? PEG_OPP_PESSIMISTIC : PEG_OPP_RATIONAL,
       settings->peg_scenario_stride, settings->peg_nested,
@@ -394,8 +408,277 @@ static const Move *autoplay_solver_solve_peg(
   if (record) {
     autoplay_solver_record_peg(ctx, game, &result);
   }
+  {
+    const char *peg_log_env = getenv("MAGPIE_AUTOPLAY_PEG_LOG");
+    if (peg_log_env != NULL && atoi(peg_log_env) > 0) {
+      printf("peglog: bag %d threads %d seconds %.1f stage %d partial %d "
+             "win %.4f\n",
+             bag_get_letters(game_get_bag(game)), num_threads,
+             ctimer_elapsed_seconds(&result.timer),
+             result.last_completed_stage, result.last_stage_partial ? 1 : 0,
+             result.best_win);
+      fflush(stdout);
+    }
+  }
   peg_result_destroy(&result);
   return &ctx->move;
+}
+
+// ----- PEG time study (MAGPIE_PEG_STUDY) ---------------------------------
+//
+// One reference solve per position with every candidate's completion logged,
+// so the move any shorter budget would have played (the top of the last stage
+// finished in time) can be read off afterwards; then a follow-up solve that
+// carries the reference best and every stage's top to the deepest fidelity, so
+// each of those moves has a value at the reference's own fidelity.
+
+enum { PEG_STUDY_MAX_EVENTS = 200000, PEG_STUDY_MAX_STAGES = 32 };
+
+typedef struct PegStudyEvent {
+  int stage;
+  double win;
+  double spread;
+  int64_t ns;
+  Move move;
+} PegStudyEvent;
+
+typedef struct PegStudyLog {
+  PegStudyEvent *events;
+  atomic_int n;
+  int64_t stage_start_ns[PEG_STUDY_MAX_STAGES];
+  int stage_k[PEG_STUDY_MAX_STAGES];
+  int stage_plies[PEG_STUDY_MAX_STAGES];
+  int max_stage_started;
+} PegStudyLog;
+
+static void peg_study_on_stage_start(int stage_idx, int k_cands, int inner_d,
+                                     int emptier_plies, void *user_data) {
+  (void)inner_d;
+  PegStudyLog *log = (PegStudyLog *)user_data;
+  if (stage_idx < 0 || stage_idx >= PEG_STUDY_MAX_STAGES) {
+    return;
+  }
+  log->stage_start_ns[stage_idx] = ctimer_monotonic_ns();
+  log->stage_k[stage_idx] = k_cands;
+  log->stage_plies[stage_idx] = emptier_plies;
+  if (stage_idx > log->max_stage_started) {
+    log->max_stage_started = stage_idx;
+  }
+}
+
+static void peg_study_on_cand_done(int stage_idx, int cand_rank,
+                                   const Move *cand, double win_pct,
+                                   double mean_spread, int scen_done,
+                                   int64_t completed_ns, bool reordered,
+                                   void *user_data) {
+  (void)cand_rank;
+  (void)scen_done;
+  (void)reordered;
+  PegStudyLog *log = (PegStudyLog *)user_data;
+  const int i = atomic_fetch_add(&log->n, 1);
+  if (i >= PEG_STUDY_MAX_EVENTS) {
+    return;
+  }
+  log->events[i] = (PegStudyEvent){.stage = stage_idx,
+                                   .win = win_pct,
+                                   .spread = mean_spread,
+                                   .ns = completed_ns,
+                                   .move = *cand};
+}
+
+static void peg_study_fill_args(PegArgs *peg_args, Game *game,
+                                ThreadControl *thread_control, int num_threads,
+                                double seconds,
+                                const AutoplaySolverSettings *settings,
+                                TranspositionTable *shared_tt,
+                                const Move *const *moves, int n_moves,
+                                PegStudyLog *log) {
+  peg_args_fill(
+      game, thread_control, num_threads, seconds, /*max_stage=*/0,
+      /*greedy_seed_only=*/false, settings->peg_stage_top_k,
+      settings->peg_num_stages, /*inner_top_k=*/0, PEG_OPP_RATIONAL,
+      settings->peg_scenario_stride, settings->peg_nested,
+      /*nested_cand_cap=*/0, settings->peg_nested_cand_caps,
+      settings->peg_nested_num_cand_caps, /*nested_stride=*/0,
+      settings->peg_nested_strides, AUTOPLAY_SOLVER_NUM_NESTED_STRIDES,
+      /*nested_emptier_ply_cap=*/0, settings->peg_nested_max_depth,
+      /*nested_score_actual=*/false, /*nested_pessimistic=*/false,
+      settings->disable_best_reply_shortcuts, /*first_win=*/false,
+      /*early_cutoff=*/false, /*opp_rack_known=*/false,
+      /*first_win_intermediate=*/false, /*skip_noncutting_stages=*/false,
+      /*final_stage_cutoff=*/false, /*eval_bag_order=*/NULL,
+      /*eval_bag_order_len=*/0, /*limit_tiles_left=*/false,
+      /*max_tiles_left=*/0, moves, n_moves, moves, n_moves,
+      /*include_per_scenario=*/false,
+      log ? peg_study_on_stage_start : NULL,
+      log ? peg_study_on_cand_done : NULL, /*on_scenario_done=*/NULL, log,
+      /*poll=*/NULL, shared_tt, /*checkpoint=*/NULL, /*resume=*/false,
+      peg_args);
+}
+
+static void peg_study_move_string(StringBuilder *sb, const Game *game,
+                                  const Move *move) {
+  string_builder_clear(sb);
+  string_builder_add_move(sb, game_get_board(game), move, game_get_ld(game),
+                          false);
+}
+
+bool autoplay_solver_peg_study(Game *game, TranspositionTable *shared_tt,
+                               int num_threads, double seconds,
+                               double followup_seconds, int position_id,
+                               FILE *out, Move *best_out,
+                               ErrorStack *error_stack) {
+  AutoplaySolverSettings settings;
+  autoplay_solver_settings_set_defaults(&settings);
+  PegStudyLog *log = calloc_or_die(1, sizeof(PegStudyLog));
+  log->events = malloc_or_die(sizeof(PegStudyEvent) * PEG_STUDY_MAX_EVENTS);
+  atomic_init(&log->n, 0);
+  log->max_stage_started = -1;
+
+  // Reference solve.
+  ThreadControl *thread_control = autoplay_solver_thread_control_create(NULL);
+  PegArgs peg_args;
+  peg_study_fill_args(&peg_args, game, thread_control, num_threads, seconds,
+                      &settings, shared_tt, NULL, 0, log);
+  const int64_t start_ns = ctimer_monotonic_ns();
+  PegResult result = {0};
+  peg_solve(&peg_args, &result, error_stack);
+  thread_control_destroy(thread_control);
+  if (!error_stack_is_empty(error_stack) || result.n_top_cands == 0) {
+    peg_result_destroy(&result);
+    free(log->events);
+    free(log);
+    return false;
+  }
+  *best_out = result.best_move;
+
+  StringBuilder *sb = string_builder_create();
+  char *cgp = game_get_cgp(game, true);
+  fprintf(out, "pos %d bag %d threads %d budget %.1f cgp %s\n", position_id,
+          bag_get_letters(game_get_bag(game)), num_threads, seconds, cgp);
+  free(cgp);
+  for (int s = 0; s <= log->max_stage_started && s < PEG_STUDY_MAX_STAGES;
+       s++) {
+    fprintf(out, "stage %d %d start %.3f k %d plies %d\n", position_id, s,
+            (double)(log->stage_start_ns[s] - start_ns) / 1e9, log->stage_k[s],
+            log->stage_plies[s]);
+  }
+  int n_events = atomic_load(&log->n);
+  if (n_events > PEG_STUDY_MAX_EVENTS) {
+    n_events = PEG_STUDY_MAX_EVENTS;
+  }
+  // Every halving-stage completion, and stage 0's best only (it scores every
+  // root move). Also each stage's top, for the follow-up solve.
+  int stage_top[PEG_STUDY_MAX_STAGES];
+  for (int s = 0; s < PEG_STUDY_MAX_STAGES; s++) {
+    stage_top[s] = -1;
+  }
+  int64_t stage0_last_ns = 0;
+  int stage0_count = 0;
+  for (int i = 0; i < n_events; i++) {
+    const PegStudyEvent *e = &log->events[i];
+    if (e->stage < 0 || e->stage >= PEG_STUDY_MAX_STAGES) {
+      continue;
+    }
+    if (stage_top[e->stage] < 0 || e->win > log->events[stage_top[e->stage]].win ||
+        (e->win == log->events[stage_top[e->stage]].win &&
+         e->spread > log->events[stage_top[e->stage]].spread)) {
+      stage_top[e->stage] = i;
+    }
+    if (e->stage == 0) {
+      stage0_count++;
+      if (e->ns > stage0_last_ns) {
+        stage0_last_ns = e->ns;
+      }
+      continue;
+    }
+    peg_study_move_string(sb, game, &e->move);
+    fprintf(out, "cand %d %d %.3f %.6f %.3f %s\n", position_id, e->stage,
+            (double)(e->ns - start_ns) / 1e9, e->win, e->spread,
+            string_builder_peek(sb));
+  }
+  if (stage_top[0] >= 0) {
+    const PegStudyEvent *e = &log->events[stage_top[0]];
+    peg_study_move_string(sb, game, &e->move);
+    fprintf(out, "stage0 %d n %d done %.3f top %.6f %.3f %s\n", position_id,
+            stage0_count, (double)(stage0_last_ns - start_ns) / 1e9, e->win,
+            e->spread, string_builder_peek(sb));
+  }
+  peg_study_move_string(sb, game, &result.best_move);
+  fprintf(out, "result %d seconds %.3f stage %d partial %d win %.6f spread "
+               "%.3f best %s\n",
+          position_id, ctimer_elapsed_seconds(&result.timer),
+          result.last_completed_stage, result.last_stage_partial ? 1 : 0,
+          result.best_win, result.best_spread, string_builder_peek(sb));
+
+  // Follow-up: the reference best and every stage's top, deduplicated by
+  // move string, all protected so each reaches the deepest fidelity.
+  Move follow_moves[PEG_STUDY_MAX_STAGES + 1];
+  const Move *follow_ptrs[PEG_STUDY_MAX_STAGES + 1];
+  char *follow_strs[PEG_STUDY_MAX_STAGES + 1];
+  int n_follow = 0;
+  for (int s = -1; s < PEG_STUDY_MAX_STAGES; s++) {
+    const Move *m = NULL;
+    if (s < 0) {
+      m = &result.best_move;
+    } else if (stage_top[s] >= 0) {
+      m = &log->events[stage_top[s]].move;
+    }
+    if (m == NULL) {
+      continue;
+    }
+    peg_study_move_string(sb, game, m);
+    bool dup = false;
+    for (int j = 0; j < n_follow; j++) {
+      if (strings_equal(follow_strs[j], string_builder_peek(sb))) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) {
+      continue;
+    }
+    follow_moves[n_follow] = *m;
+    follow_strs[n_follow] = string_duplicate(string_builder_peek(sb));
+    n_follow++;
+  }
+  peg_result_destroy(&result);
+  for (int j = 0; j < n_follow; j++) {
+    follow_ptrs[j] = &follow_moves[j];
+  }
+  if (n_follow >= 2) {
+    ThreadControl *tc2 = autoplay_solver_thread_control_create(NULL);
+    PegArgs follow_args;
+    peg_study_fill_args(&follow_args, game, tc2, num_threads,
+                        followup_seconds, &settings, shared_tt, follow_ptrs,
+                        n_follow, NULL);
+    PegResult follow = {0};
+    peg_solve(&follow_args, &follow, error_stack);
+    thread_control_destroy(tc2);
+    if (error_stack_is_empty(error_stack)) {
+      fprintf(out, "follow %d seconds %.3f stage %d partial %d n %d\n",
+              position_id, ctimer_elapsed_seconds(&follow.timer),
+              follow.last_completed_stage, follow.last_stage_partial ? 1 : 0,
+              follow.n_top_cands);
+      for (int j = 0; j < follow.n_top_cands; j++) {
+        peg_study_move_string(sb, game, &follow.top_cands[j].move);
+        fprintf(out, "fval %d %.6f %.3f %s\n", position_id,
+                follow.top_cands[j].win_pct, follow.top_cands[j].mean_spread,
+                string_builder_peek(sb));
+      }
+    }
+    peg_result_destroy(&follow);
+  } else {
+    fprintf(out, "follow %d single\n", position_id);
+  }
+  for (int j = 0; j < n_follow; j++) {
+    free(follow_strs[j]);
+  }
+  fflush(out);
+  string_builder_destroy(sb);
+  free(log->events);
+  free(log);
+  return error_stack_is_empty(error_stack);
 }
 
 const Move *autoplay_solver_solve(AutoplaySolverCtx *ctx,

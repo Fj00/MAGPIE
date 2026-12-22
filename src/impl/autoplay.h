@@ -7,6 +7,7 @@
 #include "../ent/game.h"
 #include "../ent/sim_args.h"
 #include "../ent/thread_control.h"
+#include "../ent/vmodel_hier.h"
 #include "../util/io_util.h"
 #include "play_chooser.h"
 #include <stdbool.h>
@@ -109,6 +110,39 @@ void autoplay(const AutoplayArgs *args, AutoplayResults *autoplay_results,
 // lives, so giving every one of N concurrent games' solves all N threads
 // (N + N^2 at once) exhausts the pool from N = 22; shared, they take at most
 // N more.
+// The bag win models loaded from MAGPIE_VMODEL_BAGS (indexed by bag key, the
+// physical bag + RACK_SIZE) and their static-leave function, for the pool
+// heat picker. False when none are loaded.
+bool autoplay_vmh_bag_models(const VModelHier *const **by_bag,
+                             VmhStaticFn *static_fn, void **static_ctx);
+// Loads those models (and strategy 2's tables) from the environment without an
+// autoplay run (the heatpick command). False when MAGPIE_VMODEL_BAGS has none.
+bool autoplay_vmh_load_env(void);
+
+// The production bag picker (vmodel_endgame_pick_move: bag model argmax over
+// plays, exchanges and a pass, with the six-pass guards and, under
+// MAGPIE_PICK_STRATEGY2=1, the pass filter and the spread tie rule) on game,
+// for the heat picker's rules (2026-12-11). ml: a list for every move (also
+// holds a returned pass). NULL when the bag has no model or nothing scored.
+typedef struct AutoplayRulesPick {
+  double win;              // the pick's win% (-1 when none)
+  double pass_win;         // the pass's win% (-1 when not scored)
+  bool pass_allowed;       // a pass survived the guards and the pass filter
+  bool pass_wins_outright; // a pass ends the game won
+  bool exch_allowed;       // exchanges survived the standoff guard
+} AutoplayRulesPick;
+const Move *autoplay_vmh_rules_pick(Game *game, MoveList *ml,
+                                    AutoplayRulesPick *out);
+// 2026-12-14: the empty board (autoplay_vmh_load_env with MAGPIE_VMODEL_PATHS
+// .vmh entries / MAGPIE_VMODEL_PLACEMENT). The turn model for the player on turn
+// (T = consecutive scoreless turns + 1, capped at 6), NULL off the empty board or
+// when not loaded; autoplay_vmh_rules_pick uses it (+ placement) there.
+const VModelHier *autoplay_vmh_turn_model(const Game *game);
+// The placement term (win%) of a play on the empty board, 0 otherwise.
+double autoplay_placement_term(const Game *game, const Move *m);
+// The bag's spread model (strategy 2's tie-breaker), or NULL.
+const VModelHier *autoplay_vmh_spread_model(int bag_key);
+
 int autoplay_solver_num_threads(int total_num_threads,
                                 int num_concurrent_games);
 

@@ -135,6 +135,9 @@ sim_args_fill(const int num_plies, const MoveList *move_list,
   sim_args->bai_options.arm_avoid_prune = NULL;
   sim_args->bai_options.num_arm_avoid_prune = 0;
   sim_args->bai_options.draws_per_sample = 1;
+  sim_args->bai_options.challenger_func = NULL;   // built-in top-two (heatpick sets its own)
+  sim_args->bai_options.challenger_ctx = NULL;
+  sim_args->bai_options.leader_func = NULL;       // live36: astar leads (heatpick sets its own)
   // Pure win% (no spread contribution) is (1.0, 0.0, 100.0).
   sim_args->utility_w_winpct = utility_w_winpct;
   sim_args->utility_w_spread = utility_w_spread;
