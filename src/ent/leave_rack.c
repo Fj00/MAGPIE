@@ -12,6 +12,9 @@ struct LeaveRack {
   EncodedRack exchanged;
   int draws;
   Equity equity;
+  // 2026-12-22 (MAGPIE_INFER_GAP=1): the rack's best equity minus the target
+  // move's equity (0 when the target move was the rack's top); 0 otherwise
+  Equity gap;
 };
 
 // Used by the inference_results
@@ -41,6 +44,10 @@ int leave_rack_get_draws(const LeaveRack *leave_rack) {
 
 Equity leave_rack_get_equity(const LeaveRack *leave_rack) {
   return leave_rack->equity;
+}
+
+Equity leave_rack_get_gap(const LeaveRack *leave_rack) {
+  return leave_rack->gap;
 }
 
 int leave_rack_list_get_count(const LeaveRackList *leave_rack_list) {
@@ -195,10 +202,11 @@ void leave_rack_list_insert_leave_rack(const LeaveRack *leave_rack,
 
 void leave_rack_list_insert_rack(const Rack *leave, const Rack *exchanged,
                                  int number_of_draws_for_leave, Equity equity,
-                                 LeaveRackList *lrl) {
+                                 Equity gap, LeaveRackList *lrl) {
   rack_encode(leave, &lrl->spare_leave_rack->leave);
   lrl->spare_leave_rack->draws = number_of_draws_for_leave;
   lrl->spare_leave_rack->equity = equity;
+  lrl->spare_leave_rack->gap = gap;
   if (exchanged && !rack_is_empty(exchanged)) {
     rack_encode(exchanged, &lrl->spare_leave_rack->exchanged);
   }

@@ -79,6 +79,10 @@ typedef struct Inference {
   // the top move.
   Equity equity_margin;
   bool use_infer_cutoff_optimization;
+  // 2026-12-22 MAGPIE_INFER_GAP=1 (soft-equity inference): find each rack's
+  // exact top equity (no cutoff optimization, no census early stop) and record
+  // gap = top - target move equity with every surviving rack
+  bool record_gap;
   // Every worker walks every possible leave in the same order;
   // current_rack_index is the position of the walk. A worker evaluates only
   // the leaves at the claim_size positions from claimed_rack_index, which it
@@ -473,7 +477,9 @@ void evaluate_possible_leave(Inference *inference) {
   // always stops there.
   Equity top_equity;
   if (inference->census_play_scores != NULL) {
-    top_equity = get_top_equity_from_census(inference, target_equity_cutoff);
+    top_equity = get_top_equity_from_census(
+        inference,
+        inference->record_gap ? EQUITY_MAX_VALUE : target_equity_cutoff);
   } else {
     top_equity = move_get_equity(get_top_equity_move_for_inferences(
         inference->game, inference->move_list,
@@ -485,6 +491,13 @@ void evaluate_possible_leave(Inference *inference) {
                           rack_is_empty(inference->bag_as_rack);
   if (!recordable) {
     return;
+  }
+  // MAGPIE_INFER_GAP: target move equity = cutoff - margin; top is exact here
+  Equity gap = 0;
+  if (inference->record_gap) {
+    const Equity target_equity =
+        target_equity_cutoff - inference->equity_margin;
+    gap = top_equity > target_equity ? top_equity - target_equity : 0;
   }
 
   const uint64_t number_of_draws_for_leave = get_number_of_draws_for_rack(
@@ -514,7 +527,7 @@ void evaluate_possible_leave(Inference *inference) {
     if (lrl) {
       leave_rack_list_insert_rack(
           best_exchange_leave, inference->current_target_exchanged,
-          (int)number_of_draws_for_leave, current_leave_value, lrl);
+          (int)number_of_draws_for_leave, current_leave_value, gap, lrl);
     }
     alias_method_add_rack(
         inference_results_get_alias_method(inference->results),
@@ -533,7 +546,7 @@ void evaluate_possible_leave(Inference *inference) {
     if (lrl) {
       leave_rack_list_insert_rack(inference->current_target_leave, NULL,
                                   (int)number_of_draws_for_leave,
-                                  current_leave_value, lrl);
+                                  current_leave_value, gap, lrl);
     }
   }
 }
@@ -672,6 +685,13 @@ Inference *inference_create(const Game *game, const InferenceArgs *args,
       leave_size >= INFERENCE_CUTOFF_MIN_EXCHANGE_LEAVE_SIZE;
   inference->use_infer_cutoff_optimization =
       args->use_inference_cutoff_optimization && !is_small_exchange;
+  {
+    const char *gap_env = getenv("MAGPIE_INFER_GAP");
+    inference->record_gap = gap_env != NULL && strcmp(gap_env, "1") == 0;
+    if (inference->record_gap) {
+      inference->use_infer_cutoff_optimization = false;
+    }
+  }
   inference->current_rack_index = 0;
 
   inference->current_target_leave = rack_create(inference->ld_size);
@@ -716,6 +736,13 @@ void inference_reset(Inference *inference, const Game *game,
       leave_size >= INFERENCE_CUTOFF_MIN_EXCHANGE_LEAVE_SIZE;
   inference->use_infer_cutoff_optimization =
       args->use_inference_cutoff_optimization && !is_small_exchange;
+  {
+    const char *gap_env = getenv("MAGPIE_INFER_GAP");
+    inference->record_gap = gap_env != NULL && strcmp(gap_env, "1") == 0;
+    if (inference->record_gap) {
+      inference->use_infer_cutoff_optimization = false;
+    }
+  }
   inference->current_rack_index = 0;
 
   rack_reset(inference->current_target_leave);

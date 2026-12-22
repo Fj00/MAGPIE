@@ -172,7 +172,7 @@ void test_leave_rack_reset(void) {
     for (int j = 0; j < capacity; j++) {
       // The contents of the rack and the count doesn't matter since we are just
       // testing that the list resizing works.
-      leave_rack_list_insert_rack(&rack, &rack, 0, 0, lrl);
+      leave_rack_list_insert_rack(&rack, &rack, 0, 0, 0, lrl);
     }
     i++;
   }

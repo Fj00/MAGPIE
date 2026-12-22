@@ -299,8 +299,11 @@ StringGrid *get_common_leaves_string_grid(
   if (num_leaves_to_display > max_num_leaves_to_display) {
     num_leaves_to_display = max_num_leaves_to_display;
   }
+  // 2026-12-22 MAGPIE_INFER_GAP=1: a last column with each rack's equity gap
+  const char *gap_env = getenv("MAGPIE_INFER_GAP");
+  const bool show_gap = gap_env != NULL && strcmp(gap_env, "1") == 0;
   StringGrid *sg_common_leaves =
-      string_grid_create(num_leaves_to_display + 1, 5, 2);
+      string_grid_create(num_leaves_to_display + 1, show_gap ? 6 : 5, 2);
   int curr_row = 0;
   int curr_col = 0;
   // The first column which designates the rank can be blank
@@ -321,6 +324,10 @@ StringGrid *get_common_leaves_string_grid(
                            string_duplicate("To"));
       string_grid_set_cell(sg_common_leaves, curr_row, curr_col++,
                            string_duplicate("Eq"));
+    }
+    if (show_gap) {
+      string_grid_set_cell(sg_common_leaves, curr_row, curr_col++,
+                           string_duplicate("Gap"));
     }
   }
 
@@ -385,6 +392,12 @@ StringGrid *get_common_leaves_string_grid(
           equity_to_double(leave_rack_get_equity(leave_rack));
       string_grid_set_cell(sg_common_leaves, curr_row, curr_col++,
                            get_formatted_string("%.2f", leave_rack_equity));
+    }
+    if (show_gap) {
+      string_grid_set_cell(
+          sg_common_leaves, curr_row, curr_col++,
+          get_formatted_string(
+              "%.2f", equity_to_double(leave_rack_get_gap(leave_rack))));
     }
     curr_row++;
   }
